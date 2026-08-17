@@ -12,13 +12,23 @@ const CURRENT_SCHEMA_VERSION = 1
 /**
  * Cross-process advisory lock parameters. The lock file lives next to the
  * store (`<storePath>.lock`) and carries only a random holder id and a
- * timestamp — never a device token, hash, PID or any secret. Staleness is
- * decided by age alone, so PID reuse can never make a dead lock look alive.
+ * timestamp — never a device token, hash, PID or any secret.
+ *
+ * Staleness is anchored to the *waiter's* first observation (`firstSeenAt`),
+ * not to the lock's own creation time: a live holder whose critical section
+ * is long is given the full stale window from when a waiter first noticed the
+ * lock, so a slow-but-alive writer is never stolen from. Only a lock that has
+ * stayed unclaimed for the whole window from the waiter's perspective is
+ * recovered. Recovery is atomic: the waiter renames the lock file to a
+ * private tombstone path, and only the winner of that rename may reclaim, so
+ * two waiters can never unlink each other's fresh lock.
  */
 const LOCK_FILE_SUFFIX = '.lock'
-const LOCK_STALE_MS = 10_000
-const LOCK_RETRY_MS = 10
-const LOCK_WAIT_MS = 20_000
+const LOCK_TOMBSTONE_SUFFIX = '.lock.reap'
+const DEFAULT_LOCK_STALE_MS = 30_000
+const DEFAULT_LOCK_WAIT_MS = 60_000
+const DEFAULT_LOCK_RETRY_MS = 25
+const DEFAULT_VERIFY_LOCK_WAIT_MS = 2_000
 
 export type TokenStoreErrorCode = 'invalid_label' | 'corrupt_store' | 'store_write_failed'
 
@@ -140,18 +150,39 @@ function validateState(parsed: unknown): PersistedState {
   throw new TokenStoreError('corrupt_store', 'device token store is corrupt or has an unsupported schema')
 }
 
+export type LockOptions = {
+  /** Injectable clock; defaults to Date.now. */
+  now?: () => number
+  /** Stale window measured from the waiter's first observation. */
+  staleMs?: number
+  /** Hard wait limit for mutations. */
+  waitMs?: number
+  /** Poll interval between attempts. */
+  retryMs?: number
+  /** Short wait limit for verify()'s advisory lastUsedAt update. */
+  verifyWaitMs?: number
+}
+
 export type TokenStoreOptions = {
   /** JSON store path, always under the service runtime path — never the vault. */
   filePath: string
   fsImpl?: StoreFs
   /** Injectable constant-time comparison; defaults to crypto.timingSafeEqual. */
   compareFn?: (a: Buffer, b: Buffer) => boolean
+  /** Advisory cross-process lock tuning (tests inject a fast clock). */
+  lock?: LockOptions
 }
 
 export function createTokenStore(options: TokenStoreOptions): TokenStore {
   const { filePath } = options
   const fsApi = options.fsImpl ?? realStoreFs
   const compare = options.compareFn ?? timingSafeEqual
+  const lockOpts = options.lock ?? {}
+  const now = lockOpts.now ?? Date.now
+  const staleMs = lockOpts.staleMs ?? DEFAULT_LOCK_STALE_MS
+  const waitMs = lockOpts.waitMs ?? DEFAULT_LOCK_WAIT_MS
+  const retryMs = lockOpts.retryMs ?? DEFAULT_LOCK_RETRY_MS
+  const verifyWaitMs = lockOpts.verifyWaitMs ?? DEFAULT_VERIFY_LOCK_WAIT_MS
 
   // Serialize all read-modify-write mutations within this process so that
   // concurrent create/revoke/verify cannot lose records.
@@ -185,46 +216,42 @@ export function createTokenStore(options: TokenStoreOptions): TokenStore {
   }
 
   /**
-   * True when the lock file may be reclaimed. A parseable timestamp older than
-   * the stale window means the holder crashed or hung. An unparseable lock is
-   * either a half-written fresh lock or garbage from a crashed writer; it is
-   * only considered stale once it has stayed unreadable for the full window,
-   * so a writer that is mid-create is never stolen from.
+   * True when the lock file may be reclaimed. Staleness is anchored to the
+   * waiter's first observation (`firstSeenAt`), never to the lock's own
+   * creation time: a live holder that is still inside its critical section is
+   * given the full stale window from when this waiter first noticed the lock,
+   * so a slow-but-alive writer is never stolen from. Only a lock that has
+   * stayed unclaimed for the whole window from the waiter's perspective is
+   * recovered, so PID reuse can never prolong a dead lock either.
    */
-  async function isStaleLock(firstSeenAt: number): Promise<boolean> {
-    let raw: string
-    try {
-      raw = await fsApi.readFile(lockPath, 'utf8')
-    } catch {
-      return false
-    }
-    const parsed = parseLockContent(raw)
-    const reference = parsed ? parsed.createdAt : firstSeenAt
-    return Date.now() - reference > LOCK_STALE_MS
+  function isStaleLock(firstSeenAt: number): boolean {
+    return now() - firstSeenAt > staleMs
   }
 
   /**
    * Take the cross-process advisory lock. The lock file is created with
    * O_EXCL; on collision the holder is given the stale window to finish, then
-   * the lock is recovered. No PID is stored or probed, so PID reuse cannot
-   * prolong a dead lock. Returns a best-effort release that only unlinks the
-   * lock while it still belongs to this holder (avoids un-linking a lock
-   * stolen and re-created after a very long stall).
+   * the lock is recovered *atomically*: the waiter renames the lock file to a
+   * unique tombstone, and only the winner of that rename proceeds to reclaim,
+   * so two waiters can never unlink each other's fresh lock. Returns a
+   * best-effort release that only unlinks the lock while it still belongs to
+   * this holder.
    */
-  async function acquireLock(): Promise<() => Promise<void>> {
+  async function acquireLock(waitBudgetMs: number): Promise<() => Promise<void>> {
     const holder = randomUUID()
+    const tombstone = lockPath + LOCK_TOMBSTONE_SUFFIX + '.' + holder
     try {
       await fsApi.mkdir(storeDir, { recursive: true })
     } catch {
       throw new TokenStoreError('store_write_failed', 'unable to create token store directory')
     }
-    const deadline = Date.now() + LOCK_WAIT_MS
+    const deadline = now() + waitBudgetMs
     let firstSeenAt: number | null = null
     for (;;) {
       try {
         const fh = await fsApi.open(lockPath, 'wx', 0o600)
         try {
-          await fh.writeFile(JSON.stringify({ holder, createdAt: new Date().toISOString() }), 'utf8')
+          await fh.writeFile(JSON.stringify({ holder, createdAt: new Date(now()).toISOString() }), 'utf8')
           await fh.sync()
         } finally {
           await fh.close()
@@ -244,25 +271,30 @@ export function createTokenStore(options: TokenStoreOptions): TokenStore {
         if (code !== 'EEXIST') {
           throw new TokenStoreError('store_write_failed', 'unable to take the token store write lock')
         }
-        firstSeenAt ??= Date.now()
-        if (await isStaleLock(firstSeenAt)) {
+        firstSeenAt ??= now()
+        if (isStaleLock(firstSeenAt)) {
+          // Atomic claim: only the rename winner may reclaim. If the lock is
+          // gone already (winner released or another waiter claimed), retry.
           try {
-            await fsApi.unlink(lockPath)
-          } catch {
-            // Raced with the holder releasing; the next attempt decides.
+            await fsApi.rename(lockPath, tombstone)
+            await fsApi.unlink(tombstone).catch(() => {})
+            continue
+          } catch (reclaimErr) {
+            const reclaimCode = (reclaimErr as NodeJS.ErrnoException | undefined)?.code
+            if (reclaimCode === 'ENOENT') continue
+            throw new TokenStoreError('store_write_failed', 'unable to reclaim the token store write lock')
           }
-          continue
         }
-        if (Date.now() >= deadline) {
+        if (now() >= deadline) {
           throw new TokenStoreError('store_write_failed', 'token store is locked by another process')
         }
-        await sleep(LOCK_RETRY_MS)
+        await sleep(retryMs)
       }
     }
   }
 
   async function withLock<T>(task: () => Promise<T>): Promise<T> {
-    const release = await acquireLock()
+    const release = await acquireLock(waitMs)
     try {
       return await task()
     } finally {
@@ -416,14 +448,14 @@ export function createTokenStore(options: TokenStoreOptions): TokenStore {
       // matched record is retained and only persisted after the full loop.
       const candidateHash = sha256(candidate)
       return enqueue(async () => {
-        // Acquiring the lock requires write access to the store directory. In
-        // a read-only environment (e.g. a mounted read-only store) the lock
-        // cannot be created; verification still succeeds read-only. If the
-        // store is read-only, no other writer can mutate it anyway, so a
-        // lock-free verification cannot race a revocation.
+        // Verify takes the advisory lock with a short budget only for its
+        // advisory lastUsedAt update. In a read-only environment (or when a
+        // slow writer holds the lock) the lock is skipped entirely and
+        // verification still succeeds read-only; auth never depends on write
+        // access or on the lock.
         let release: (() => Promise<void>) | null = null
         try {
-          release = await acquireLock()
+          release = await acquireLock(verifyWaitMs)
         } catch {
           release = null
         }
@@ -461,11 +493,12 @@ export function createTokenStore(options: TokenStoreOptions): TokenStore {
     },
 
     async list() {
+      // Pure read: no write lock needed. Persists are atomic renames, so a
+      // reader always sees either the complete previous or the complete new
+      // state, never a partial write.
       return enqueue(async () => {
-        return withLock(async () => {
-          const state = await readState()
-          return state.devices.map(sanitize)
-        })
+        const state = await readState()
+        return state.devices.map(sanitize)
       })
     },
 

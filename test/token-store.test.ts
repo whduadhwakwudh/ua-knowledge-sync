@@ -738,12 +738,93 @@ describe('cross-process store mutation lock', () => {
   it('reclaims a lock file left behind by a crashed writer once it is stale', async () => {
     const { filePath } = await makeTwoWriters()
     const lockPath = filePath + LOCK_SUFFIX
-    const stale = { holder: crypto.randomUUID(), createdAt: new Date(Date.now() - 60_000).toISOString() }
+    // Injectable clock: staleness is measured from the waiter's first
+    // observation, so we advance time to cross the window.
+    let clock = 1_000_000
+    const stale = { holder: crypto.randomUUID(), createdAt: new Date(clock - 60_000).toISOString() }
     await fs.promises.writeFile(lockPath, JSON.stringify(stale), 'utf8')
 
-    const store = createTokenStore({ filePath })
-    const { plaintext } = await store.createDevice('fresh')
+    const store = createTokenStore({ filePath, lock: { now: () => clock, staleMs: 100, retryMs: 5, waitMs: 10_000 } })
+    const pending = store.createDevice('fresh').then((r) => r)
+    await sleepMs(30)
+    clock += 200
+    const { plaintext } = await pending
     expect((await store.verify(plaintext))?.label).toBe('fresh')
     expect(fs.existsSync(lockPath)).toBe(false)
+  })
+
+  it('gives a live holder the full stale window from the waiter first noticing the lock, not from its creation', async () => {
+    const { filePath, shared, writerA } = await makeTwoWriters()
+    const { device } = await writerA.createDevice('victim')
+    shared.resetStoreReads()
+
+    // Freeze writer A inside its revoke persist (holds the lock, rename gated).
+    shared.blockRenames()
+    const aRead = shared.nextStoreRead()
+    const revokeA = writerA.revoke(device.id)
+    await aRead
+
+    // Simulate the old-bug scenario: the lock's own createdAt is very old,
+    // so the pre-fix createdAt-anchored check would reclaim it immediately.
+    let clock = 1_000_000
+    const lockPath = filePath + LOCK_SUFFIX
+    const holder = JSON.parse(await fs.promises.readFile(lockPath, 'utf8'))
+    await fs.promises.writeFile(
+      lockPath,
+      JSON.stringify({ holder: holder.holder, createdAt: new Date(clock - 9_999_999).toISOString() }),
+      'utf8',
+    )
+
+    // Writer B waits with a fast clock. It must NOT reclaim while less than
+    // the stale window has elapsed since B first observed the lock.
+    const writerB = createTokenStore({
+      filePath,
+      fsImpl: shared.fsApi,
+      lock: { now: () => clock, staleMs: 100, retryMs: 5, waitMs: 10_000 },
+    })
+    const createB = writerB.createDevice('late-device')
+    await sleepMs(30)
+    clock += 50 // still inside B's stale window (100ms)
+    await sleepMs(30)
+    expect(shared.storeReadCount()).toBe(1)
+
+    // Once the window elapses from B's perspective, the lock is reclaimed.
+    clock += 100
+    shared.releaseRenameGates()
+    const [, created] = await Promise.all([revokeA, createB])
+    expect(created.device.label).toBe('late-device')
+
+    const all = await writerA.list()
+    expect(all.find((d) => d.id === device.id)?.status).toBe('revoked')
+    expect(all.find((d) => d.label === 'late-device')).toBeDefined()
+    // No tombstone leftovers either.
+    const leftovers = (await fs.promises.readdir(path.dirname(filePath))).filter(
+      (f) => f.startsWith(path.basename(filePath) + LOCK_SUFFIX),
+    )
+    expect(leftovers).toEqual([])
+  })
+
+  it('lists devices on a store that is read-only (no write lock required)', async () => {
+    const dir = await makeDir()
+    const filePath = path.join(dir, 'devices.json')
+    const seeding = createTokenStore({ filePath })
+    const { device } = await seeding.createDevice('phone')
+
+    // Reads and lock-file open both fail; list must still work (pure read).
+    const errno = (code: string): NodeJS.ErrnoException => {
+      const e = new Error(code) as NodeJS.ErrnoException
+      e.code = code
+      return e
+    }
+    const readOnlyFs: StoreFs = {
+      mkdir: () => Promise.reject(errno('EACCES')),
+      readFile: (p, e) => fs.promises.readFile(p, e),
+      open: () => Promise.reject(errno('EACCES')),
+      rename: () => Promise.reject(errno('EACCES')),
+      unlink: () => Promise.reject(errno('EACCES')),
+    }
+    const store = createTokenStore({ filePath, fsImpl: readOnlyFs })
+    const all = await store.list()
+    expect(all.map((d) => d.id)).toContain(device.id)
   })
 })

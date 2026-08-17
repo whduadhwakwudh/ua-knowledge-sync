@@ -61,6 +61,21 @@ describe('parseCliArgs', () => {
     }
   })
 
+  it('rejects duplicate options instead of silently keeping the last value', () => {
+    expect(parseCliArgs(['create', '--label', 'a', '--label', 'b'])).toEqual({
+      ok: false,
+      error: 'duplicate option: --label',
+    })
+    expect(parseCliArgs(['create', '--label=a', '--label=b'])).toEqual({
+      ok: false,
+      error: 'duplicate option: --label',
+    })
+    expect(parseCliArgs(['revoke', '--id', 'a', '--id', 'b'])).toEqual({
+      ok: false,
+      error: 'duplicate option: --id',
+    })
+  })
+
   it('parses list and list --json', () => {
     expect(parseCliArgs(['list'])).toEqual({ ok: true, command: { kind: 'list', json: false } })
     expect(parseCliArgs(['list', '--json'])).toEqual({ ok: true, command: { kind: 'list', json: true } })

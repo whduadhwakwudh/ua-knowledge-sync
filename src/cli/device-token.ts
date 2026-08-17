@@ -66,6 +66,10 @@ export function parseCliArgs(argv: readonly string[]): CliParseResult {
         // control character could hide a pasted secret or corrupt the table.
         return { ok: false, error: 'label must not contain control characters' }
       }
+      if (options[name] !== undefined) {
+        // Repeated options would silently keep the last value; reject instead.
+        return { ok: false, error: `duplicate option: --${name}` }
+      }
       options[name] = value
       continue
     }
