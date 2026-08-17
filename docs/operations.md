@@ -141,3 +141,15 @@ DeepSeek Harness 拥有端口 **8787**（网关）与 **3080**（Web UI），并
 - 服务启动失败只输出一行通用错误（`server failed to start`），不泄露配置/路径/密钥；结合 err.log 排查（如 dist 未构建、端口被占）。
 - 端口占用：`Get-NetTCPConnection -LocalPort 8790 -State Listen | Select-Object OwningProcess`。
 - 令牌库：`D:\ua-knowledge-sync\runtime\devices.json`（只存哈希；不要提交、不要外发）。
+
+## 11. 部署脚本注意事项（2026-08-17 实测）
+
+- **`start-hidden.vbs` 必须是 UTF-16 LE + BOM 编码**。WSH 的 VBScript 引擎不认 UTF-8 BOM（cscript 报"无效字符"），而本文件含非 ASCII vault 路径（`D:\个人知识库`）。若被误存为 UTF-8，自启将完全失效；静态测试 `test/public-smoke.static.test.ts` 有编码断言（首两字节 `FF FE`）防止回归。
+- 修改 VBS 时请保持 UTF-16 LE + BOM；可用 `node -e` 或 PowerShell 写入时指定 `UnicodeEncoding($false, $true)`。
+
+## 12. 响应头与 manifest 缓存行为
+
+- 所有响应带 `X-Content-Type-Options: nosniff`。
+- `/v1/manifest` 返回 `Cache-Control: no-store`（客户端绝不缓存 manifest）。
+- `/v1/documents/:id` 与 `/v1/artifacts/:id` 返回 `Cache-Control: private, max-age=0, must-revalidate`（新鲜度由 ETag/304 条件请求决定）。
+- manifest 构建有**指纹缓存**（`src/manifest-cache.ts`）：按允许列表文件的 `路径:size:mtime` 生成目录指纹 + 5 秒 TTL；vault 未变时复用缓存，不读文件内容。任何增删改都会改变指纹而失效。纯逻辑层，不影响 `buildManifest` 正确性。
