@@ -275,6 +275,9 @@ export function createTokenStore(options: TokenStoreOptions): TokenStore {
         if (isStaleLock(firstSeenAt)) {
           // Atomic claim: only the rename winner may reclaim. If the lock is
           // gone already (winner released or another waiter claimed), retry.
+          // On Windows a rename can transiently fail with EPERM/EACCES/EBUSY
+          // while another process holds the file open; those are retried like
+          // any other lock contention and only a real failure aborts.
           try {
             await fsApi.rename(lockPath, tombstone)
             await fsApi.unlink(tombstone).catch(() => {})
@@ -282,6 +285,13 @@ export function createTokenStore(options: TokenStoreOptions): TokenStore {
           } catch (reclaimErr) {
             const reclaimCode = (reclaimErr as NodeJS.ErrnoException | undefined)?.code
             if (reclaimCode === 'ENOENT') continue
+            if (reclaimCode === 'EPERM' || reclaimCode === 'EACCES' || reclaimCode === 'EBUSY') {
+              if (now() >= deadline) {
+                throw new TokenStoreError('store_write_failed', 'token store is locked by another process')
+              }
+              await sleep(retryMs)
+              continue
+            }
             throw new TokenStoreError('store_write_failed', 'unable to reclaim the token store write lock')
           }
         }
