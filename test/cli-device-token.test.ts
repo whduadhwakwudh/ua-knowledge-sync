@@ -48,6 +48,19 @@ describe('parseCliArgs', () => {
     })
   })
 
+  it('rejects labels containing control characters with fixed text', () => {
+    for (const bad of ['tab\there', 'new\nline', 'esc\u001b[31m', 'del\u007f', 'c1\u009b']) {
+      expect(parseCliArgs(['create', '--label', bad])).toEqual({
+        ok: false,
+        error: 'label must not contain control characters',
+      })
+      expect(parseCliArgs(['create', `--label=${bad}`])).toEqual({
+        ok: false,
+        error: 'label must not contain control characters',
+      })
+    }
+  })
+
   it('parses list and list --json', () => {
     expect(parseCliArgs(['list'])).toEqual({ ok: true, command: { kind: 'list', json: false } })
     expect(parseCliArgs(['list', '--json'])).toEqual({ ok: true, command: { kind: 'list', json: true } })
@@ -147,6 +160,42 @@ describe('runCli list', () => {
     expect(JSON.stringify(parsed)).not.toContain('tokenHash')
     expect(JSON.stringify(parsed)).not.toContain(plaintext)
     expect(JSON.stringify(parsed)).not.toContain('devices')
+  })
+
+  it('escapes control characters in the plain table but keeps them in --json', async () => {
+    const { dir, runner, stdout } = await makeCli()
+    // createDevice now rejects control characters, so simulate historical
+    // dirty data by writing the store file directly.
+    const filePath = path.join(dir, 'devices.json')
+    const raw = {
+      schemaVersion: 1,
+      devices: [
+        { id: 'id-1', label: 'safe', tokenHash: 'a'.repeat(64), createdAt: '2026-01-01T00:00:00.000Z', lastUsedAt: null, revokedAt: null },
+        { id: 'id-2', label: 'tab\there', tokenHash: 'b'.repeat(64), createdAt: '2026-01-01T00:00:00.000Z', lastUsedAt: null, revokedAt: null },
+        { id: 'id-3', label: 'new\nline', tokenHash: 'c'.repeat(64), createdAt: '2026-01-01T00:00:00.000Z', lastUsedAt: null, revokedAt: null },
+        { id: 'id-4', label: 'esc\u001b[31mred\u001b[0m', tokenHash: 'd'.repeat(64), createdAt: '2026-01-01T00:00:00.000Z', lastUsedAt: null, revokedAt: null },
+      ],
+    }
+    await fs.promises.writeFile(filePath, JSON.stringify(raw), 'utf8')
+
+    await runner(['list'])
+    const text = stdout.join('')
+    expect(text).toContain('safe')
+    expect(text).toContain('\\t')
+    expect(text).toContain('\\n')
+    expect(text).toContain('\\u001b')
+    expect(text).not.toContain('tab\there')
+    expect(text).not.toContain('new\nline')
+    expect(text).not.toContain('\u001b[31m')
+    // The header keeps its real tab separators.
+    expect(text).toContain('id\tlabel\tcreatedAt')
+
+    stdout.length = 0
+    await runner(['list', '--json'])
+    const parsed = JSON.parse(stdout.join(''))
+    expect(parsed.map((d: { label: string }) => d.label)).toEqual(
+      expect.arrayContaining(['safe', 'tab\there', 'new\nline', 'esc\u001b[31mred\u001b[0m']),
+    )
   })
 })
 

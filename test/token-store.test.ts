@@ -251,6 +251,112 @@ describe('verify: constant-time comparisons across every stored record', () => {
   })
 })
 
+describe('verify: lastUsedAt update is best-effort', () => {
+  function errno(code: string): NodeJS.ErrnoException {
+    const e = new Error(code) as NodeJS.ErrnoException
+    e.code = code
+    return e
+  }
+
+  /** Real fs wrapper whose mutating operations can be switched off mid-run. */
+  function makeSwitchableFs() {
+    let frozen = false
+    const fsApi: StoreFs = {
+      mkdir: (p, o) => fs.promises.mkdir(p, o),
+      readFile: (p, e) => fs.promises.readFile(p, e),
+      open: async (p, flags, mode) => {
+        if (frozen) throw errno('EACCES')
+        const fh = await fs.promises.open(p, flags, mode)
+        return { writeFile: (d, en) => fh.writeFile(d, en), sync: () => fh.sync(), close: () => fh.close() }
+      },
+      rename: (a, b) => (frozen ? Promise.reject(errno('EPERM')) : fs.promises.rename(a, b)),
+      unlink: (p) => fs.promises.unlink(p),
+    }
+    return { fsApi, freeze: () => { frozen = true } }
+  }
+
+  it('returns the device when the store becomes read-only after create', async () => {
+    const dir = await makeDir()
+    const filePath = path.join(dir, 'devices.json')
+    const { fsApi, freeze } = makeSwitchableFs()
+    const store = createTokenStore({ filePath, fsImpl: fsApi })
+    const { plaintext, device } = await store.createDevice('phone')
+    freeze()
+
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    let result: ReturnType<typeof store.verify> extends Promise<infer R> ? R : never = null
+    let thrown: unknown = null
+    try {
+      result = await store.verify(plaintext)
+    } catch (err) {
+      thrown = err
+    }
+    consoleError.mockRestore()
+
+    expect(thrown).toBeNull()
+    expect(result).not.toBeNull()
+    expect(result!.id).toBe(device.id)
+    expect(result!.status).toBe('active')
+    const json = JSON.stringify(result)
+    expect(json).not.toContain('tokenHash')
+    expect(json).not.toContain(plaintext)
+    expect(consoleError).not.toHaveBeenCalled()
+
+    // The store file is untouched: lastUsedAt may remain old.
+    const raw = JSON.parse(await fs.promises.readFile(filePath, 'utf8'))
+    expect(raw.devices[0].lastUsedAt).toBeNull()
+    expect(raw.devices[0].revokedAt).toBeNull()
+  })
+
+  it('never treats a store write fault as an invalid token when only the persist fails', async () => {
+    const dir = await makeDir()
+    const filePath = path.join(dir, 'devices.json')
+    // The device must exist on disk first, so create it with the real fs
+    // (create is fail-closed: a write fault there must surface).
+    const seeding = createTokenStore({ filePath })
+    const { plaintext, device } = await seeding.createDevice('phone')
+
+    // Then verify through a store where reads and the lock work but the
+    // final rename always fails: the lastUsedAt persist is advisory only.
+    const fsApi: StoreFs = {
+      mkdir: (p, o) => fs.promises.mkdir(p, o),
+      readFile: (p, e) => fs.promises.readFile(p, e),
+      open: async (p, flags, mode) => {
+        const fh = await fs.promises.open(p, flags, mode)
+        return { writeFile: (d, en) => fh.writeFile(d, en), sync: () => fh.sync(), close: () => fh.close() }
+      },
+      rename: () => Promise.reject(errno('EPERM')),
+      unlink: (p) => fs.promises.unlink(p),
+    }
+    const store = createTokenStore({ filePath, fsImpl: fsApi })
+
+    let thrown: unknown = null
+    let result: Awaited<ReturnType<typeof store.verify>> = null
+    try {
+      result = await store.verify(plaintext)
+    } catch (err) {
+      thrown = err
+    }
+    expect(thrown).toBeNull()
+    expect(result?.id).toBe(device.id)
+    expect(result?.status).toBe('active')
+  })
+
+  it('still propagates a genuinely corrupt store instead of silently accepting a token', async () => {
+    const dir = await makeDir()
+    const filePath = path.join(dir, 'devices.json')
+    await fs.promises.writeFile(filePath, '{ this is not json', 'utf8')
+    const store = createTokenStore({ filePath })
+    try {
+      await store.verify('any-candidate')
+      throw new Error('expected corrupt_store error')
+    } catch (err) {
+      expect(err).toBeInstanceOf(TokenStoreError)
+      expect((err as TokenStoreError).code).toBe('corrupt_store')
+    }
+  })
+})
+
 describe('revoke', () => {
   it('marks revokedAt idempotently and reports not-found clearly', async () => {
     const { store, readRaw } = await makeStore()
@@ -366,6 +472,89 @@ describe('atomic writes', () => {
     const leftover = (await fs.promises.readdir(dir)).filter((f) => f.endsWith('.tmp'))
     expect(leftover).toEqual([])
   })
+
+  it('unlinks a stale temp file on EEXIST and retries once with a fresh sequence', async () => {
+    const dir = await makeDir()
+    const filePath = path.join(dir, 'devices.json')
+    // A crashed writer left a temp file that collides with our first attempt.
+    const stale = path.join(dir, `.devices.json.${process.pid}.0.tmp`)
+    await fs.promises.writeFile(stale, 'stale', 'utf8')
+
+    const store = createTokenStore({ filePath })
+    const { plaintext } = await store.createDevice('second-chance')
+    expect((await store.verify(plaintext))?.label).toBe('second-chance')
+
+    const leftovers = (await fs.promises.readdir(dir)).filter((f) => f.endsWith('.tmp'))
+    expect(leftovers).toEqual([])
+    expect(await fs.promises.readFile(filePath, 'utf8')).toContain('second-chance')
+  })
+
+  it('fails closed when the retry attempt also collides (retry happens exactly once)', async () => {
+    const dir = await makeDir()
+    const filePath = path.join(dir, 'devices.json')
+    for (const seq of [0, 1]) {
+      await fs.promises.writeFile(path.join(dir, `.devices.json.${process.pid}.${seq}.tmp`), 'stale', 'utf8')
+    }
+    const store = createTokenStore({ filePath })
+    try {
+      await store.createDevice('x')
+      throw new Error('expected store_write_failed')
+    } catch (err) {
+      expect(err).toBeInstanceOf(TokenStoreError)
+      expect((err as TokenStoreError).code).toBe('store_write_failed')
+    }
+    // Fail closed: the store file must never be created or replaced.
+    expect(fs.existsSync(filePath)).toBe(false)
+  })
+
+  it('fsyncs the store directory after the rename', async () => {
+    const dir = await makeDir()
+    const filePath = path.join(dir, 'devices.json')
+    let dirSyncCount = 0
+    const real: StoreFs = {
+      mkdir: (p, o) => fs.promises.mkdir(p, o),
+      readFile: (p, e) => fs.promises.readFile(p, e),
+      open: async (p, flags, mode) => {
+        const fh = await fs.promises.open(p, flags, mode)
+        return {
+          writeFile: (d, en) => fh.writeFile(d, en),
+          sync: async () => {
+            if (flags === 'r') dirSyncCount += 1
+            return fh.sync()
+          },
+          close: () => fh.close(),
+        }
+      },
+      rename: (a, b) => fs.promises.rename(a, b),
+      unlink: (p) => fs.promises.unlink(p),
+    }
+    const store = createTokenStore({ filePath, fsImpl: real })
+    await store.createDevice('synced')
+    expect(dirSyncCount).toBeGreaterThanOrEqual(1)
+  })
+
+  it('ignores an unsupported or denied directory fsync', async () => {
+    const dir = await makeDir()
+    const filePath = path.join(dir, 'devices.json')
+    const real: StoreFs = {
+      mkdir: (p, o) => fs.promises.mkdir(p, o),
+      readFile: (p, e) => fs.promises.readFile(p, e),
+      open: async (p, flags, mode) => {
+        if (flags === 'r') {
+          const e = new Error('directory open not supported') as NodeJS.ErrnoException
+          e.code = 'EISDIR'
+          throw e
+        }
+        const fh = await fs.promises.open(p, flags, mode)
+        return { writeFile: (d, en) => fh.writeFile(d, en), sync: () => fh.sync(), close: () => fh.close() }
+      },
+      rename: (a, b) => fs.promises.rename(a, b),
+      unlink: (p) => fs.promises.unlink(p),
+    }
+    const store = createTokenStore({ filePath, fsImpl: real })
+    const { plaintext } = await store.createDevice('ok')
+    expect((await store.verify(plaintext))?.label).toBe('ok')
+  })
 })
 
 describe('concurrency', () => {
@@ -394,5 +583,167 @@ describe('concurrency', () => {
     expect(revoked?.status).toBe('revoked')
     expect(revoked?.revokedAt).toEqual(expect.any(String))
     expect(verified?.lastUsedAt).toEqual(expect.any(String))
+  })
+})
+
+const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+describe('cross-process store mutation lock', () => {
+  const LOCK_SUFFIX = '.lock'
+
+  /**
+   * A shared "OS" for two logical writers (two store instances that share
+   * `UA_TOKEN_STORE` but not an in-process queue). Wraps the real fs so lock
+   * semantics stay faithful, and adds test hooks: count store reads, gate
+   * renames to freeze a writer mid-persist.
+   */
+  function makeSharedFs(filePath: string) {
+    const storePath = path.normalize(filePath)
+    const state = {
+      storeReadCount: 0,
+      blockRenames: false,
+      renameGates: [] as Array<() => void>,
+      readWaiters: [] as Array<() => void>,
+    }
+    const fsApi: StoreFs = {
+      mkdir: (p, o) => fs.promises.mkdir(p, o),
+      readFile: async (p, encoding) => {
+        if (path.normalize(p) === storePath) {
+          state.storeReadCount += 1
+          const waiter = state.readWaiters.shift()
+          waiter?.()
+        }
+        return fs.promises.readFile(p, encoding)
+      },
+      open: async (p, flags, mode) => {
+        const fh = await fs.promises.open(p, flags, mode)
+        return {
+          writeFile: (d, e) => fh.writeFile(d, e),
+          sync: () => fh.sync(),
+          close: () => fh.close(),
+        }
+      },
+      rename: (from, to) => {
+        if (path.normalize(to) === storePath && state.blockRenames) {
+          return new Promise((resolve) => {
+            state.renameGates.push(() => resolve(fs.promises.rename(from, to)))
+          })
+        }
+        return fs.promises.rename(from, to)
+      },
+      unlink: (p) => fs.promises.unlink(p),
+    }
+    return {
+      fsApi,
+      storeReadCount: () => state.storeReadCount,
+      resetStoreReads() {
+        state.storeReadCount = 0
+      },
+      nextStoreRead(): Promise<void> {
+        return new Promise((resolve) => state.readWaiters.push(resolve))
+      },
+      blockRenames() {
+        state.blockRenames = true
+      },
+      releaseRenameGates() {
+        state.blockRenames = false
+        const gates = state.renameGates.splice(0)
+        for (const gate of gates) gate()
+      },
+    }
+  }
+
+  async function makeTwoWriters() {
+    const dir = await makeDir()
+    const filePath = path.join(dir, 'devices.json')
+    const shared = makeSharedFs(filePath)
+    const writerA = createTokenStore({ filePath, fsImpl: shared.fsApi })
+    const writerB = createTokenStore({ filePath, fsImpl: shared.fsApi })
+    return { dir, filePath, shared, writerA, writerB }
+  }
+
+  it('holds a second writer at the lock so a persisted revoke cannot be reverted', async () => {
+    const { dir, filePath, shared, writerA, writerB } = await makeTwoWriters()
+    const { device } = await writerA.createDevice('victim')
+    shared.resetStoreReads()
+
+    // Freeze writer A in the middle of its revoke persist (it holds the lock
+    // and has read the store; its rename is gated).
+    shared.blockRenames()
+    const aRead = shared.nextStoreRead()
+    const revokeA = writerA.revoke(device.id)
+    await aRead
+
+    // Writer B starts a mutation while A still holds the lock: it must spin
+    // on the lock and NOT read the store yet. Without a cross-process lock B
+    // reads immediately and can overwrite A's revoke with its stale snapshot.
+    const createB = writerB.createDevice('late-device')
+    await sleepMs(120)
+    expect(shared.storeReadCount()).toBe(1)
+
+    shared.releaseRenameGates()
+    const [, created] = await Promise.all([revokeA, createB])
+    expect(created.device.label).toBe('late-device')
+
+    const all = await writerA.list()
+    const victim = all.find((d) => d.id === device.id)
+    const late = all.find((d) => d.label === 'late-device')
+    expect(victim?.status).toBe('revoked')
+    expect(victim?.revokedAt).toEqual(expect.any(String))
+    expect(late).toBeDefined()
+
+    const lockLeftovers = (await fs.promises.readdir(dir)).filter((f) => f === path.basename(filePath) + LOCK_SUFFIX)
+    expect(lockLeftovers).toEqual([])
+  })
+
+  it('stress: two writers on one shared store never lose a create or a revoke', async () => {
+    const { writerA, writerB } = await makeTwoWriters()
+    const iterations = 10
+    for (let i = 0; i < iterations; i++) {
+      const { device } = await writerA.createDevice(`victim-${i}`)
+      await Promise.all([writerA.revoke(device.id), writerB.createDevice(`late-${i}`)])
+    }
+    const all = await writerA.list()
+    expect(all).toHaveLength(iterations * 2)
+    for (const d of all) {
+      if (d.label.startsWith('victim-')) {
+        expect(d.status).toBe('revoked')
+      } else {
+        expect(d.status).toBe('active')
+      }
+    }
+  })
+
+  it('waits while a fresh lock is held and proceeds once it is released', async () => {
+    const { filePath } = await makeTwoWriters()
+    const lockPath = filePath + LOCK_SUFFIX
+    const fresh = { holder: crypto.randomUUID(), createdAt: new Date().toISOString() }
+    await fs.promises.writeFile(lockPath, JSON.stringify(fresh), 'utf8')
+
+    const store = createTokenStore({ filePath })
+    let done = false
+    const pending = store.createDevice('waiter').then((r) => {
+      done = true
+      return r
+    })
+    await sleepMs(120)
+    expect(done).toBe(false)
+
+    await fs.promises.unlink(lockPath)
+    const result = await pending
+    expect(result.device.label).toBe('waiter')
+    expect(fs.existsSync(lockPath)).toBe(false)
+  })
+
+  it('reclaims a lock file left behind by a crashed writer once it is stale', async () => {
+    const { filePath } = await makeTwoWriters()
+    const lockPath = filePath + LOCK_SUFFIX
+    const stale = { holder: crypto.randomUUID(), createdAt: new Date(Date.now() - 60_000).toISOString() }
+    await fs.promises.writeFile(lockPath, JSON.stringify(stale), 'utf8')
+
+    const store = createTokenStore({ filePath })
+    const { plaintext } = await store.createDevice('fresh')
+    expect((await store.verify(plaintext))?.label).toBe('fresh')
+    expect(fs.existsSync(lockPath)).toBe(false)
   })
 })

@@ -61,6 +61,11 @@ export function parseCliArgs(argv: readonly string[]): CliParseResult {
       if (value.length === 0) {
         return { ok: false, error: `--${name} requires a non-empty value` }
       }
+      if (name === 'label' && /[\u0000-\u001f\u007f-\u009f]/.test(value)) {
+        // Fixed text only: the offending label is user-controlled and a
+        // control character could hide a pasted secret or corrupt the table.
+        return { ok: false, error: 'label must not contain control characters' }
+      }
       options[name] = value
       continue
     }
@@ -108,6 +113,31 @@ export type CliDeps = {
   stderr: (line: string) => void
 }
 
+/**
+ * Escapes a field for the plain-text device table. Control characters (C0/C1)
+ * are rendered as visible escape sequences so an unexpected label or corrupt
+ * record can neither break the tab-separated layout nor inject terminal
+ * control sequences; backslash is escaped first so the output is unambiguous.
+ */
+export function escapePlainField(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f-\u009f\\]/g, (ch) => {
+    switch (ch) {
+      case '\\':
+        return '\\\\'
+      case '\t':
+        return '\\t'
+      case '\n':
+        return '\\n'
+      case '\r':
+        return '\\r'
+      default: {
+        const code = ch.codePointAt(0) ?? 0
+        return `\\u${code.toString(16).padStart(4, '0')}`
+      }
+    }
+  })
+}
+
 /** Pure CLI runner with injected store and streams; returns an exit code. */
 export async function runCli(argv: readonly string[], deps: CliDeps): Promise<number> {
   const parsed = parseCliArgs(argv)
@@ -134,7 +164,8 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<nu
       } else {
         deps.stdout('id\tlabel\tcreatedAt\tlastUsedAt\trevokedAt\tstatus\n')
         for (const d of devices) {
-          deps.stdout(`${d.id}\t${d.label}\t${d.createdAt}\t${d.lastUsedAt ?? ''}\t${d.revokedAt ?? ''}\t${d.status}\n`)
+          const fields = [d.id, d.label, d.createdAt, d.lastUsedAt ?? '', d.revokedAt ?? '', d.status]
+          deps.stdout(`${fields.map(escapePlainField).join('\t')}\n`)
         }
       }
       return 0
