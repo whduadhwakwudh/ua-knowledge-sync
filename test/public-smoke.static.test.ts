@@ -28,11 +28,20 @@ const ROOT = path.resolve(TEST_DIR, '..')
 const SCRIPTS_DIR = path.join(ROOT, 'scripts')
 const DOCS_DIR = path.join(ROOT, 'docs')
 
-/** Reads a UTF-8 text file under the repo root, stripping a BOM if present. */
+/**
+ * Reads a project text file, decoding it regardless of encoding: WSH runs
+ * .vbs through the system ANSI codepage unless the file is UTF-16 LE with a
+ * BOM, so start-hidden.vbs is stored as UTF-16 LE + BOM (the vault path is
+ * non-ASCII). UTF-8 files (ps1/md) are read as-is with a BOM stripped.
+ */
 function readProjectText(relative: string): string {
   const abs = path.join(ROOT, relative)
-  const raw = fs.readFileSync(abs, 'utf8')
-  return raw.replace(/^\uFEFF/, '')
+  const raw = fs.readFileSync(abs)
+  // UTF-16 LE with BOM (FF FE).
+  if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe) {
+    return raw.toString('utf16le').replace(/^\uFEFF/, '')
+  }
+  return raw.toString('utf8').replace(/^\uFEFF/, '')
 }
 
 /** Every script file in scripts/ (file name → content), BOM-stripped. */
@@ -188,6 +197,13 @@ describe('deployment scripts (static safety)', () => {
     expect(content).toMatch(/WINDOW_HIDDEN/i)
     // The VBS must carry no token-shaped literal at all — not even a prefix.
     expect(content).not.toContain('uak_')
+  })
+
+  it('start-hidden.vbs is stored as UTF-16 LE with BOM (WSH requirement for non-ASCII vault paths)', () => {
+    const raw = fs.readFileSync(path.join(SCRIPTS_DIR, 'start-hidden.vbs'))
+    expect(raw.length).toBeGreaterThanOrEqual(2)
+    expect(raw[0]).toBe(0xff)
+    expect(raw[1]).toBe(0xfe)
   })
 
   it('public-smoke.ps1 reads UA_DEVICE_TOKEN from the environment only and never prints it', () => {
