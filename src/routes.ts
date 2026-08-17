@@ -7,6 +7,7 @@ import type { TokenStore } from './token-store.js'
 import type { Manifest } from './manifest.js'
 import { createArtifactIndex } from './artifact-index.js'
 import { bearerAuthPlugin } from './auth.js'
+import { createIpLimiter } from './ip-limiter.js'
 
 export const DOCUMENT_MIME = 'text/markdown; charset=utf-8'
 export const ARTIFACT_MIME = 'application/vnd.android.package-archive'
@@ -15,6 +16,8 @@ export const ARTIFACT_MIME = 'application/vnd.android.package-archive'
 export const HEALTH_RATE_LIMIT = 30
 /** Authenticated per-device-id limit, applied to manifest/document/artifact. */
 export const DEVICE_RATE_LIMIT = 300
+/** Pre-auth per-IP ceiling on protected routes; the auth hook runs after it. */
+export const PREAUTH_IP_RATE_LIMIT = 60
 export const RATE_LIMIT_TIME_WINDOW = '1 minute'
 
 export type RouteDeps = {
@@ -108,6 +111,28 @@ function sendPolicyFailure(reply: FastifyReply, err: unknown): FastifyReply {
   return reply.code(500).send({ error: 'internal_error' })
 }
 
+/**
+ * Serve-time consistency guard (closes the ETag/body skew window): the ETag
+ * is the manifest's content hash, but the body is streamed from a file
+ * re-opened later. If the file changed between manifest build and open —
+ * same size is not enough (in-place rewrite) — we 404 instead of serving new
+ * bytes under the old ETag, which would let a client cache stale content as
+ * the verified revision. mtime tolerance of one second absorbs filesystem
+ * timestamp precision differences; a real edit updates mtime anyway.
+ */
+function entryMatchesOpened(
+  entry: { size: number; mtime: string },
+  opened: OpenedFile,
+  nowMs: number,
+): boolean {
+  if (entry.size !== opened.size) return false
+  const entryMtimeMs = Date.parse(entry.mtime)
+  if (!Number.isFinite(entryMtimeMs)) return false
+  return Math.abs(opened.stat.mtimeMs - entryMtimeMs) <= 1_000
+}
+
+export { entryMatchesOpened }
+
 function manifestHandler(deps: RouteDeps) {
   return async (_request: FastifyRequest, reply: FastifyReply) => {
     // Correctness first: rebuild fresh on every request. No caching yet.
@@ -138,6 +163,12 @@ function documentHandler(deps: RouteDeps) {
     } catch (err) {
       return sendPolicyFailure(reply, err)
     }
+    if (!entryMatchesOpened(entry, opened, Date.now())) {
+      // File changed between manifest build and open: never serve new bytes
+      // under the old ETag. Close the handle and answer a generic 404.
+      await opened.handle.close().catch(() => {})
+      return reply.code(404).send({ error: 'not_found' })
+    }
     return reply
       .type(DOCUMENT_MIME)
       .header('etag', etag)
@@ -164,6 +195,10 @@ function artifactHandler(deps: RouteDeps) {
       opened = await deps.pathPolicy.open(entry.relativePath, 'artifact')
     } catch (err) {
       return sendPolicyFailure(reply, err)
+    }
+    if (!entryMatchesOpened(entry, opened, Date.now())) {
+      await opened.handle.close().catch(() => {})
+      return reply.code(404).send({ error: 'not_found' })
     }
     const size = opened.size
     let status = 200
@@ -210,19 +245,36 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
   app.get('/v1/health', { config: { rateLimit: { max: HEALTH_RATE_LIMIT } } }, async () => ({ ok: true }))
 
   app.register(
-    bearerAuthPlugin({
-      tokenStore: deps.tokenStore,
-      register: async (authed) => {
-        await authed.register(rateLimit, {
-          global: true,
-          max: DEVICE_RATE_LIMIT,
-          timeWindow: RATE_LIMIT_TIME_WINDOW,
-          keyGenerator: (req: FastifyRequest) => req.device?.id ?? req.ip,
-        })
-        authed.get('/v1/manifest', manifestHandler(deps))
-        authed.get('/v1/documents/:id', documentHandler(deps))
-        authed.get('/v1/artifacts/:id', artifactHandler(deps))
-      },
-    }),
+    async (protectedScope) => {
+      // Pre-auth per-IP ceiling, applied BEFORE the bearer-auth hook runs.
+      // @fastify/rate-limit cannot stack two global instances (the nested one
+      // replaces the parent's), so failed-auth floods (garbage tokens) are
+      // throttled by this sliding-window limiter and never saturate the
+      // token-store verification queue or the device-keyed budget.
+      const preauthIp = createIpLimiter(PREAUTH_IP_RATE_LIMIT, 60_000)
+      protectedScope.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
+        if (!preauthIp.allow(request.ip)) {
+          return reply.code(429).send({ error: 'rate_limit_exceeded' })
+        }
+        return undefined
+      })
+
+      await protectedScope.register(
+        bearerAuthPlugin({
+          tokenStore: deps.tokenStore,
+          register: async (authed) => {
+            await authed.register(rateLimit, {
+              global: true,
+              max: DEVICE_RATE_LIMIT,
+              timeWindow: RATE_LIMIT_TIME_WINDOW,
+              keyGenerator: (req: FastifyRequest) => req.device?.id ?? req.ip,
+            })
+            authed.get('/v1/manifest', manifestHandler(deps))
+            authed.get('/v1/documents/:id', documentHandler(deps))
+            authed.get('/v1/artifacts/:id', artifactHandler(deps))
+          },
+        }),
+      )
+    },
   )
 }

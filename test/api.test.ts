@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import pino from 'pino'
 import type { FastifyInstance } from 'fastify'
 import { buildApp, createAppLoggerOptions, LOG_REDACT_PATHS, CORS_ORIGINS, HEALTH_RATE_LIMIT, DEVICE_RATE_LIMIT } from '../src/app.js'
+import { PREAUTH_IP_RATE_LIMIT, entryMatchesOpened } from '../src/routes.js'
 import { createTokenStore } from '../src/token-store.js'
 import type { AppConfig } from '../src/app.js'
 
@@ -267,6 +268,65 @@ describe('rate limiting', () => {
     expect(HEALTH_RATE_LIMIT).toBeLessThan(DEVICE_RATE_LIMIT)
     expect(HEALTH_RATE_LIMIT).toBeGreaterThan(0)
     expect(DEVICE_RATE_LIMIT).toBeGreaterThan(0)
+    expect(PREAUTH_IP_RATE_LIMIT).toBeGreaterThan(0)
+  })
+
+  it('throttles failed-auth floods by IP before the token store is touched', async () => {
+    const { app } = await makeApp()
+    const statuses: number[] = []
+    // Garbage tokens (no device-keyed limiter can run) must still hit the
+    // pre-auth per-IP ceiling instead of burning the token-store verify queue.
+    for (let i = 0; i < PREAUTH_IP_RATE_LIMIT + 1; i++) {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/v1/manifest',
+        headers: { authorization: 'Bearer garbage-token-not-issued' },
+        remoteAddress: '127.0.0.1',
+      })
+      statuses.push(res.statusCode)
+    }
+    expect(statuses.slice(0, PREAUTH_IP_RATE_LIMIT).every((s) => s === 401)).toBe(true)
+    expect(statuses[statuses.length - 1]).toBe(429)
+    // A different IP is not capped by this bucket.
+    const other = await app.inject({
+      method: 'GET',
+      url: '/v1/manifest',
+      headers: { authorization: 'Bearer garbage-token-not-issued' },
+      remoteAddress: '10.9.8.7',
+    })
+    expect(other.statusCode).toBe(401)
+  })
+})
+
+describe('serve-time consistency guard (unit)', () => {
+  it('accepts an opened file whose size and mtime match the manifest entry', () => {
+    const opened = {
+      size: 100,
+      stat: { size: 100, mtimeMs: 1_700_000_000_000, ctimeMs: 0, mode: 0, dev: 0, ino: 0, isFile: true },
+    } as unknown as Parameters<typeof entryMatchesOpened>[1]
+    expect(
+      entryMatchesOpened({ size: 100, mtime: new Date(1_700_000_000_000).toISOString() }, opened, Date.now()),
+    ).toBe(true)
+  })
+
+  it('rejects a size mismatch (file changed between manifest build and open)', () => {
+    const opened = {
+      size: 101,
+      stat: { size: 101, mtimeMs: 1_700_000_000_000, ctimeMs: 0, mode: 0, dev: 0, ino: 0, isFile: true },
+    } as unknown as Parameters<typeof entryMatchesOpened>[1]
+    expect(
+      entryMatchesOpened({ size: 100, mtime: new Date(1_700_000_000_000).toISOString() }, opened, Date.now()),
+    ).toBe(false)
+  })
+
+  it('rejects a far mtime skew even when the size matches', () => {
+    const opened = {
+      size: 100,
+      stat: { size: 100, mtimeMs: 1_700_000_000_000, ctimeMs: 0, mode: 0, dev: 0, ino: 0, isFile: true },
+    } as unknown as Parameters<typeof entryMatchesOpened>[1]
+    expect(
+      entryMatchesOpened({ size: 100, mtime: new Date(1_700_000_000_000 - 5_000).toISOString() }, opened, Date.now()),
+    ).toBe(false)
   })
 })
 
