@@ -135,9 +135,10 @@ export { entryMatchesOpened }
 
 function manifestHandler(deps: RouteDeps) {
   return async (_request: FastifyRequest, reply: FastifyReply) => {
-    // Correctness first: rebuild fresh on every request. No caching yet.
+    // Correctness first: rebuild fresh on every request (fingerprint cache
+    // inside the manifest builder). Never cache the manifest client-side.
     const manifest = await deps.manifest()
-    return reply.send(manifest)
+    return reply.header('cache-control', 'no-store').send(manifest)
   }
 }
 
@@ -173,6 +174,7 @@ function documentHandler(deps: RouteDeps) {
       .type(DOCUMENT_MIME)
       .header('etag', etag)
       .header('accept-ranges', 'bytes')
+      .header('cache-control', 'private, max-age=0, must-revalidate')
       .header('content-length', String(opened.size))
       .send(streamFromFileHandle(opened, { start: 0, end: opened.size - 1 }))
   }
@@ -222,6 +224,7 @@ function artifactHandler(deps: RouteDeps) {
       .type(ARTIFACT_MIME)
       .header('etag', etag)
       .header('accept-ranges', 'bytes')
+      .header('cache-control', 'private, max-age=0, must-revalidate')
       .header('content-length', String(end !== undefined && start !== undefined ? end - start + 1 : size))
     if (status === 206 && start !== undefined && end !== undefined) {
       replyWith.header('content-range', `bytes ${start}-${end}/${size}`)
@@ -236,12 +239,18 @@ function artifactHandler(deps: RouteDeps) {
  * and gets the stricter per-IP limit via route-level config against the root
  * global:false rate-limit instance.
  *
- * Everything else is registered inside `bearerAuthPlugin`'s own context via
- * its `register` callback: the auth hook (onRequest) is added first, then the
- * device-keyed rate-limit — same context, same phase, registration order —
- * so the keyGenerator always sees `request.device`.
+ * Security headers: every response carries `X-Content-Type-Options: nosniff`
+ * (no MIME sniffing). The manifest is `Cache-Control: no-store` — the sync
+ * client must never serve a stale manifest from a cache. Documents and
+ * artifacts use `private, max-age=0, must-revalidate` so conditional
+ * If-None-Match (ETag/304) does the freshness negotiation per request.
  */
 export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
+  app.addHook('onSend', async (_request, reply, payload) => {
+    reply.header('x-content-type-options', 'nosniff')
+    return payload
+  })
+
   app.get('/v1/health', { config: { rateLimit: { max: HEALTH_RATE_LIMIT } } }, async () => ({ ok: true }))
 
   app.register(

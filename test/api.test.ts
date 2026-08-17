@@ -385,3 +385,37 @@ describe('logger redaction', () => {
     expect([...LOG_REDACT_PATHS]).toEqual(['authorization', 'req.headers.authorization', 'tokenHash', 'plaintext', '*.token'])
   })
 })
+
+describe('security response headers', () => {
+  it('every response carries X-Content-Type-Options: nosniff', async () => {
+    const { app, config } = await makeApp()
+    const token = await makeToken(config)
+    for (const [url, headers] of [
+      ['/v1/health', {}],
+      ['/v1/manifest', bearer(token)],
+      [`/v1/documents/${DOC_ID}`, bearer(token)],
+      [`/v1/artifacts/${APK_ID}`, bearer(token)],
+      ['/v1/manifest', { authorization: 'Bearer garbage' }], // 401 path too
+    ] as const) {
+      const res = await app.inject({ method: 'GET', url, headers })
+      expect(res.headers['x-content-type-options'], `${url}`).toBe('nosniff')
+    }
+  })
+
+  it('manifest is no-store so the sync client never caches a stale manifest', async () => {
+    const { app, config } = await makeApp()
+    const token = await makeToken(config)
+    const res = await app.inject({ method: 'GET', url: '/v1/manifest', headers: bearer(token) })
+    expect(res.statusCode).toBe(200)
+    expect(res.headers['cache-control']).toBe('no-store')
+  })
+
+  it('documents and artifacts use private revalidation so ETag/304 governs freshness', async () => {
+    const { app, config } = await makeApp()
+    const token = await makeToken(config)
+    const doc = await app.inject({ method: 'GET', url: `/v1/documents/${DOC_ID}`, headers: bearer(token) })
+    expect(doc.headers['cache-control']).toBe('private, max-age=0, must-revalidate')
+    const apk = await app.inject({ method: 'GET', url: `/v1/artifacts/${APK_ID}`, headers: bearer(token) })
+    expect(apk.headers['cache-control']).toBe('private, max-age=0, must-revalidate')
+  })
+})
