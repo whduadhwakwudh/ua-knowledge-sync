@@ -6,6 +6,7 @@ import type { DestinationStream, LoggerOptions } from 'pino'
 import { createTokenStore } from './token-store.js'
 import { createPathPolicy } from './path-policy.js'
 import { buildManifest } from './manifest.js'
+import { createCachedManifestBuilder } from './manifest-cache.js'
 import { registerRoutes, HEALTH_RATE_LIMIT, RATE_LIMIT_TIME_WINDOW } from './routes.js'
 
 export type AppConfig = {
@@ -66,6 +67,10 @@ export async function buildApp(config: AppConfig): Promise<FastifyInstance> {
     markdownMaxBytes: config.markdownMaxBytes,
     apkMaxBytes: config.apkMaxBytes,
   })
+  // Fingerprint-keyed short-TTL cache: an unchanged vault reuses the cached
+  // manifest instead of re-walking and re-hashing everything per request.
+  // One builder instance is shared by all routes for the app's lifetime.
+  const manifestBuilder = createCachedManifestBuilder(config, (c) => buildManifest(c))
 
   await app.register(cors, { origin: CORS_ORIGINS })
   // Root rate-limit instance is opt-in (global: false): only routes declaring
@@ -78,7 +83,11 @@ export async function buildApp(config: AppConfig): Promise<FastifyInstance> {
     timeWindow: RATE_LIMIT_TIME_WINDOW,
   })
 
-  registerRoutes(app, { tokenStore, pathPolicy, manifest: () => buildManifest(config) })
+  registerRoutes(app, {
+    tokenStore,
+    pathPolicy,
+    manifest: () => manifestBuilder.build(),
+  })
   return app
 }
 
