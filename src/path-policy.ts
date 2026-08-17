@@ -53,16 +53,24 @@ export class PathPolicyError extends Error {
 }
 
 /** Minimal filesystem surface used by the policy; injectable for tests. */
+export interface FsHandle {
+  stat(): Promise<fs.Stats>
+  close(): Promise<void>
+}
+
 export interface FsLike {
   lstat(p: string): Promise<fs.Stats>
   stat(p: string): Promise<fs.Stats>
   realpath(p: string): Promise<string>
+  /** Optional non-following open; defaults to fs.promises.open when absent. */
+  open?(p: string, flags: string | number): Promise<FsHandle>
 }
 
 const realFs: FsLike = {
   lstat: (p) => fs.promises.lstat(p),
   stat: (p) => fs.promises.stat(p),
   realpath: (p) => fs.promises.realpath(p),
+  open: (p, flags) => fs.promises.open(p, flags as string) as Promise<FsHandle>,
 }
 
 export type PathPolicyOptions = {
@@ -84,12 +92,31 @@ export type ResolvedPath = {
     mtimeMs: number
     ctimeMs: number
     mode: number
+    dev: number
+    ino: number
     isFile: boolean
   }
 }
 
+export type OpenedFile = {
+  /** Normalized '/' relative path, original case preserved. */
+  relativePath: string
+  kind: AllowedKind
+  size: number
+  /** Opened non-following handle; caller owns close(). */
+  handle: FsHandle
+  stat: ResolvedPath['stat']
+}
+
 export interface PathPolicy {
   resolve(relativePath: string, expectedKind: AllowedKind): Promise<ResolvedPath>
+  /**
+   * Resolve then open the file non-following. Re-checks every segment for a
+   * symlink/junction immediately before opening (the resolve→open TOCTOU
+   * window) and, after opening, verifies dev/ino against the resolved stat so
+   * a swapped final segment cannot serve out-of-vault content.
+   */
+  open(relativePath: string, expectedKind: AllowedKind): Promise<OpenedFile>
 }
 
 /**
@@ -234,8 +261,90 @@ export function createPathPolicy(options: PathPolicyOptions): PathPolicy {
           mtimeMs: st.mtimeMs,
           ctimeMs: st.ctimeMs,
           mode: st.mode,
+          dev: st.dev,
+          ino: st.ino,
           isFile: true,
         },
+      }
+    },
+
+    async open(relativePath, expectedKind): Promise<OpenedFile> {
+      // Resolve first: this performs every policy check (allowlist, segments,
+      // symlinks, containment, file, size) and returns the canonical path and
+      // identity. The resolve→open window is then closed below.
+      const resolved = await this.resolve(relativePath, expectedKind)
+
+      // Close the TOCTOU window: re-check every segment for a newly created
+      // symlink/junction before opening. A link escaping or pointing inside
+      // is disallowed regardless of direction.
+      let realVault: string
+      try {
+        realVault = await f.realpath(vaultRoot)
+      } catch {
+        throw new PathPolicyError('vault_unavailable')
+      }
+      const segments = resolved.relativePath.split('/')
+      let current = realVault
+      for (const seg of segments) {
+        current = path.join(current, seg)
+        let st: fs.Stats
+        try {
+          st = await f.lstat(current)
+        } catch (err) {
+          throw mapFsError(err)
+        }
+        if (st.isSymbolicLink()) {
+          throw new PathPolicyError('symlink')
+        }
+      }
+
+      // Open without following: O_NOFOLLOW on POSIX; on Windows the final
+      // segment was just re-lstat'ed and the handle identity is verified
+      // below, so a swap between lstat and open cannot escape unnoticed.
+      const openFn = f.open ?? realFs.open!
+      const flags = process.platform === 'win32' ? 'r' : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+      let handle: FsHandle
+      try {
+        handle = await openFn(resolved.absolutePath, flags)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code
+        if (code === 'ELOOP' || code === 'EMLINK') {
+          throw new PathPolicyError('symlink')
+        }
+        throw mapFsError(err)
+      }
+      try {
+        const st = await handle.stat()
+        if (!st.isFile()) {
+          throw new PathPolicyError('not_file')
+        }
+        if (st.dev !== resolved.stat.dev || st.ino !== resolved.stat.ino) {
+          // The file at the path changed between resolve and open; never
+          // serve a file we did not validate.
+          throw new PathPolicyError('symlink', 'file changed between resolution and open')
+        }
+        return {
+          relativePath: resolved.relativePath,
+          kind: resolved.kind,
+          size: st.size,
+          handle,
+          stat: {
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            ctimeMs: st.ctimeMs,
+            mode: st.mode,
+            dev: st.dev,
+            ino: st.ino,
+            isFile: true,
+          },
+        }
+      } catch (err) {
+        try {
+          await handle.close()
+        } catch {
+          /* best effort */
+        }
+        throw err
       }
     },
   }

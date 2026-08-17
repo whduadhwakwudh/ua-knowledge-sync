@@ -9,7 +9,7 @@ import {
   PathPolicyError,
   RULES,
 } from '../src/path-policy.js'
-import type { FsLike, ResolvedPath } from '../src/path-policy.js'
+import type { FsHandle, FsLike, ResolvedPath } from '../src/path-policy.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const VAULT = path.join(HERE, 'fixtures', 'vault')
@@ -232,22 +232,22 @@ describe('resolve: filesystem-level rejection', () => {
   })
 })
 
-describe('resolve: symlinks and junctions in any segment are rejected', () => {
-  function fakeSymlinkStat(): fs.Stats {
-    return {
-      isSymbolicLink: () => true,
-      isFile: () => false,
-      isDirectory: () => false,
-      isBlockDevice: () => false,
-      isCharacterDevice: () => false,
-      isFIFO: () => false,
-      isSocket: () => false,
-      dev: 0, ino: 0, mode: 0, nlink: 0, uid: 0, gid: 0, rdev: 0, size: 0, blksize: 0, blocks: 0,
-      atimeMs: 0, mtimeMs: 0, ctimeMs: 0, birthtimeMs: 0,
-      atime: new Date(0), mtime: new Date(0), ctime: new Date(0), birthtime: new Date(0),
-    } as fs.Stats
-  }
+function fakeSymlinkStat(): fs.Stats {
+  return {
+    isSymbolicLink: () => true,
+    isFile: () => false,
+    isDirectory: () => false,
+    isBlockDevice: () => false,
+    isCharacterDevice: () => false,
+    isFIFO: () => false,
+    isSocket: () => false,
+    dev: 0, ino: 0, mode: 0, nlink: 0, uid: 0, gid: 0, rdev: 0, size: 0, blksize: 0, blocks: 0,
+    atimeMs: 0, mtimeMs: 0, ctimeMs: 0, birthtimeMs: 0,
+    atime: new Date(0), mtime: new Date(0), ctime: new Date(0), birthtime: new Date(0),
+  } as fs.Stats
+}
 
+describe('resolve: symlinks and junctions in any segment are rejected', () => {
   interface LinkDef { link: string; target: string; type: 'file' | 'dir' | 'junction' }
 
   function overlaySymlinks(root: string, linkPaths: string[]): FsLike {
@@ -355,6 +355,89 @@ describe('resolve: symlinks and junctions in any segment are rejected', () => {
     const policy = makePolicy({ vaultRoot: root, fsImpl })
     await expectCode(policy.resolve('wiki/real.md', 'document'), 'symlink')
     await expectCode(policy.resolve('wiki/sub/x.md', 'document'), 'symlink')
+  })
+})
+
+describe('open: TOCTOU-safe file opening', () => {
+  it('opens an allowlisted file and the handle matches the resolved identity', async () => {
+    const policy = makePolicy()
+    const opened = await policy.open('wiki/Allowed.md', 'document')
+    expect(opened.relativePath).toBe('wiki/Allowed.md')
+    expect(opened.kind).toBe('document')
+    expect(opened.size).toBeGreaterThan(0)
+    expect(opened.stat.isFile).toBe(true)
+    expect(typeof opened.stat.dev).toBe('number')
+    expect(typeof opened.stat.ino).toBe('number')
+    // The handle is readable and its stat matches the open result.
+    const st = await opened.handle.stat()
+    expect(st.size).toBe(opened.size)
+    await opened.handle.close()
+  })
+
+  it('rejects a symlink segment created between resolve and open (TOCTOU window)', async () => {
+    const root = await makeRoot()
+    await fs.promises.mkdir(path.join(root, 'wiki'), { recursive: true })
+    await fs.promises.writeFile(path.join(root, 'wiki', 'real.md'), '# real\n')
+    // Inject a fs whose lstat reports the final segment as a symlink only on
+    // the second call (the re-check inside open), simulating a swap after
+    // resolve.
+    let calls = 0
+    const base: FsLike = {
+      lstat: (p) => fs.promises.lstat(p),
+      stat: (p) => fs.promises.stat(p),
+      realpath: (p) => fs.promises.realpath(p),
+      open: (p) => fs.promises.open(p, 'r') as Promise<FsHandle>,
+    }
+    const fsImpl: FsLike = {
+      ...base,
+      lstat: async (p) => {
+        calls += 1
+        if (calls > 4 && path.normalize(p) === path.normalize(path.join(root, 'wiki', 'real.md'))) {
+          return fakeSymlinkStat()
+        }
+        return fs.promises.lstat(p)
+      },
+    }
+    const policy = makePolicy({ vaultRoot: root, fsImpl })
+    // resolve() itself still succeeds; open() re-checks and must reject.
+    await policy.resolve('wiki/real.md', 'document')
+    await expectCode(policy.open('wiki/real.md', 'document'), 'symlink')
+  })
+
+  it('rejects when the file is replaced between resolve and open (dev/ino mismatch)', async () => {
+    const root = await makeRoot()
+    await fs.promises.mkdir(path.join(root, 'wiki'), { recursive: true })
+    await fs.promises.mkdir(path.join(root, 'outside'), { recursive: true })
+    await fs.promises.writeFile(path.join(root, 'wiki', 'real.md'), '# real\n')
+    await fs.promises.writeFile(path.join(root, 'outside', 'secret.md'), 'secret\n')
+
+    // open() returns a handle whose fstat identity differs from resolve()'s
+    // (simulates the path being swapped to a different file after resolve).
+    let openCalls = 0
+    const fsImpl: FsLike = {
+      lstat: (p) => fs.promises.lstat(p),
+      stat: (p) => fs.promises.stat(p),
+      realpath: (p) => fs.promises.realpath(p),
+      open: async (p) => {
+        openCalls += 1
+        if (openCalls === 1) {
+          // First open (inside open()) returns the swapped outside file.
+          return fs.promises.open(path.join(root, 'outside', 'secret.md'), 'r') as Promise<FsHandle>
+        }
+        return fs.promises.open(p, 'r') as Promise<FsHandle>
+      },
+    }
+    const policy = makePolicy({ vaultRoot: root, fsImpl })
+    const err = await expectCode(policy.open('wiki/real.md', 'document'), 'symlink')
+    expect(err.message).not.toContain(root)
+  })
+
+  it('applies size limits and kind checks before opening', async () => {
+    const root = await makeRoot()
+    await fs.promises.mkdir(path.join(root, 'outputs'), { recursive: true })
+    await fs.promises.writeFile(path.join(root, 'outputs', 'big.apk'), Buffer.alloc(64))
+    const policy = makePolicy({ vaultRoot: root, markdownMaxBytes: 5_242_880, apkMaxBytes: 32 })
+    await expectCode(policy.open('outputs/big.apk', 'artifact'), 'too_large')
   })
 })
 
