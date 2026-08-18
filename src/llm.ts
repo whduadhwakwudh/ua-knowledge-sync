@@ -1,0 +1,159 @@
+/**
+ * LLM ask service for the knowledge-base assistant (/v1/ask).
+ *
+ * The service holds the provider API key server-side only (UA_LLM_API_KEY /
+ * .env) and never ships it to clients. The client supplies a question plus
+ * optional knowledge chunks retrieved locally from its own synced cache; the
+ * service composes a system prompt with source attribution rules, calls the
+ * OpenAI-compatible chat completions endpoint (DeepSeek by default) with a
+ * hard timeout, and returns only the answer text.
+ *
+ * Every provider interaction is isolated behind an injectable `fetchImpl` so
+ * tests can stub the upstream without network access.
+ */
+
+export type KnowledgeChunk = {
+  title: string
+  excerpt: string
+  relativePath: string
+}
+
+export type AskResult = {
+  answer: string
+}
+
+export type AskErrorCode = 'not_configured' | 'timeout' | 'upstream' | 'network' | 'parse'
+
+export class AskError extends Error {
+  readonly code: AskErrorCode
+  /** Upstream HTTP status when code === 'upstream'. */
+  readonly status?: number
+
+  constructor(code: AskErrorCode, message: string, status?: number) {
+    super(message)
+    this.name = 'AskError'
+    this.code = code
+    this.status = status
+  }
+}
+
+export type AskService = {
+  ask(question: string, knowledge: KnowledgeChunk[]): Promise<AskResult>
+}
+
+export type AskServiceOptions = {
+  apiKey?: string
+  baseUrl?: string
+  model?: string
+  timeoutMs?: number
+  fetchImpl?: typeof fetch
+}
+
+/** Max input sizes the assistant accepts (mirrored by route validation). */
+export const MAX_QUESTION_CHARS = 2_000
+export const MAX_KNOWLEDGE_CHUNKS = 10
+export const MAX_CHUNK_TITLE_CHARS = 200
+export const MAX_CHUNK_EXCERPT_CHARS = 1_000
+export const MAX_CHUNK_PATH_CHARS = 300
+
+export function systemPrompt(): string {
+  return (
+    '你是「个人知识库」的智能助手。用户的知识库包含 wiki（长期知识）与 outputs（任务产物）等 Markdown 笔记。\n' +
+    '回答规则：\n' +
+    '1. 优先依据下方提供的「知识片段」作答；每个片段标注了来源（相对路径）。\n' +
+    '2. 引用知识片段时，在答案中标注来源，格式如（来源：wiki/xxx.md）。\n' +
+    '3. 如果知识片段不足以回答，明确说明依据不足，再基于通用知识给出建议；不要编造片段中没有的内容。\n' +
+    '4. 用中文回答，简洁、条理清晰。'
+  )
+}
+
+function composeUserContent(question: string, knowledge: KnowledgeChunk[]): string {
+  const parts: string[] = [`问题：${question}`]
+  if (knowledge.length > 0) {
+    const chunks = knowledge
+      .map(
+        (k, i) =>
+          `[${i + 1}] ${k.relativePath} — ${k.title}\n${k.excerpt}`,
+      )
+      .join('\n\n')
+    parts.push(`知识片段（来自用户知识库）：\n${chunks}`)
+  }
+  parts.push('请回答。')
+  return parts.join('\n\n')
+}
+
+export function createAskService(options: AskServiceOptions): AskService {
+  const fetchImpl = options.fetchImpl ?? fetch
+  // 默认值兜底：旧配置（无 UA_LLM_*）构建 app 时助手仍可装配，只是未配置 key。
+  const baseUrl = options.baseUrl ?? 'https://api.deepseek.com'
+  const model = options.model ?? 'deepseek-chat'
+  const timeoutMs = options.timeoutMs ?? 60_000
+  const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`
+
+  async function ask(question: string, knowledge: KnowledgeChunk[]): Promise<AskResult> {
+    if (!options.apiKey) {
+      throw new AskError('not_configured', 'LLM API key is not configured')
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let response: Response
+    try {
+      response = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${options.apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          stream: false,
+          temperature: 0.3,
+          max_tokens: 2_000,
+          messages: [
+            { role: 'system', content: systemPrompt() },
+            { role: 'user', content: composeUserContent(question, knowledge) },
+          ],
+        }),
+        signal: controller.signal,
+      })
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new AskError('timeout', 'LLM request timed out')
+      }
+      throw new AskError('network', 'LLM request failed at the network layer')
+    } finally {
+      clearTimeout(timer)
+    }
+
+    if (!response.ok) {
+      throw new AskError('upstream', `LLM provider returned ${response.status}`, response.status)
+    }
+
+    let payload: unknown
+    try {
+      payload = await response.json()
+    } catch {
+      throw new AskError('parse', 'LLM response is not valid JSON')
+    }
+    const answer = extractAnswer(payload)
+    if (answer === null) {
+      throw new AskError('parse', 'LLM response is missing a usable answer')
+    }
+    return { answer }
+  }
+
+  return { ask }
+}
+
+/** Pull the first assistant message text out of a chat-completions payload. */
+export function extractAnswer(payload: unknown): string | null {
+  if (payload === null || typeof payload !== 'object') return null
+  const root = payload as { choices?: unknown }
+  if (!Array.isArray(root.choices) || root.choices.length === 0) return null
+  const choice = root.choices[0]
+  if (choice === null || typeof choice !== 'object') return null
+  const message = (choice as { message?: unknown }).message
+  if (message === null || typeof message !== 'object') return null
+  const content = (message as { content?: unknown }).content
+  return typeof content === 'string' && content.trim().length > 0 ? content : null
+}

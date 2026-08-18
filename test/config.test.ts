@@ -13,6 +13,10 @@ describe('loadConfig', () => {
       tokenStorePath: './runtime/devices.json',
       markdownMaxBytes: 5_242_880,
       apkMaxBytes: 262_144_000,
+      llmApiKey: undefined,
+      llmBaseUrl: 'https://api.deepseek.com',
+      llmModel: 'deepseek-chat',
+      llmTimeoutMs: 60_000,
     })
   })
 
@@ -32,7 +36,26 @@ describe('loadConfig', () => {
       tokenStorePath: './runtime/other.json',
       markdownMaxBytes: 1024,
       apkMaxBytes: 2048,
+      llmApiKey: undefined,
+      llmBaseUrl: 'https://api.deepseek.com',
+      llmModel: 'deepseek-chat',
+      llmTimeoutMs: 60_000,
     })
+  })
+
+  it('parses LLM configuration when present and treats an empty key as unset', () => {
+    const cfg = loadConfig({
+      ...REQUIRED,
+      UA_LLM_API_KEY: '  sk-abc  ',
+      UA_LLM_BASE_URL: 'https://llm.custom.example/',
+      UA_LLM_MODEL: 'deepseek-reasoner',
+      UA_LLM_TIMEOUT_MS: '30000',
+    })
+    expect(cfg.llmApiKey).toBe('sk-abc')
+    expect(cfg.llmBaseUrl).toBe('https://llm.custom.example/')
+    expect(cfg.llmModel).toBe('deepseek-reasoner')
+    expect(cfg.llmTimeoutMs).toBe(30_000)
+    expect(loadConfig({ ...REQUIRED, UA_LLM_API_KEY: '   ' }).llmApiKey).toBeUndefined()
   })
 
   it('trims surrounding whitespace from string values', () => {

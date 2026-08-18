@@ -1,8 +1,12 @@
-import { pathToFileURL } from 'node:url'
+import { pathToFileURL, fileURLToPath } from 'node:url'
+import path from 'node:path'
 import type { FastifyInstance } from 'fastify'
 import { buildApp } from './app.js'
 import type { AppConfig } from './app.js'
-import { loadConfig, validateBind } from './config.js'
+import { loadConfig, loadEnvFile, validateBind } from './config.js'
+
+/** 部署目录固定为 D:\ua-knowledge-sync；.env 位于项目根（gitignored）。 */
+const ENV_FILE_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '.env')
 
 /**
  * Fixed, generic failure line. The original error is never printed: its
@@ -40,7 +44,9 @@ export async function main(
 
   let config: AppConfig
   try {
-    config = loadConfig(env)
+    // .env 提供非机密默认 + 服务端密钥（如 UA_LLM_API_KEY）；显式环境变量优先。
+    const fileEnv = loadEnvFile(ENV_FILE_PATH)
+    config = loadConfig({ ...fileEnv, ...env })
   } catch (err) {
     return reportStartupError(stderr, err)
   }

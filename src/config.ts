@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { z } from 'zod'
 import type { AppConfig } from './app.js'
@@ -7,6 +8,9 @@ export const DEFAULT_PORT = 8790
 export const DEFAULT_TOKEN_STORE = './runtime/devices.json'
 export const DEFAULT_MARKDOWN_MAX_BYTES = 5 * 1024 * 1024 // 5 MB
 export const DEFAULT_APK_MAX_BYTES = 250 * 1024 * 1024 // 250 MB
+export const DEFAULT_LLM_BASE_URL = 'https://api.deepseek.com'
+export const DEFAULT_LLM_MODEL = 'deepseek-chat'
+export const DEFAULT_LLM_TIMEOUT_MS = 60_000
 
 /**
  * Ports owned by the DeepSeek Harness host. The knowledge API must NEVER bind
@@ -77,7 +81,42 @@ const envSchema = z.object({
   UA_TOKEN_STORE: z.string().trim().min(1, 'UA_TOKEN_STORE must be a non-empty path').default(DEFAULT_TOKEN_STORE),
   UA_MARKDOWN_MAX_BYTES: z.coerce.number().int('UA_MARKDOWN_MAX_BYTES must be an integer').positive('UA_MARKDOWN_MAX_BYTES must be a positive integer').default(DEFAULT_MARKDOWN_MAX_BYTES),
   UA_APK_MAX_BYTES: z.coerce.number().int('UA_APK_MAX_BYTES must be an integer').positive('UA_APK_MAX_BYTES must be a positive integer').default(DEFAULT_APK_MAX_BYTES),
+  // 智能助手（/v1/ask）配置。UA_LLM_API_KEY 可选：未配置时助手路由返回 503，
+  // 其余服务不受影响。密钥只存服务端（环境变量或 .env），绝不下发到客户端。
+  UA_LLM_API_KEY: z.string().trim().optional(),
+  UA_LLM_BASE_URL: z.string().trim().min(1, 'UA_LLM_BASE_URL must be a non-empty URL').default(DEFAULT_LLM_BASE_URL),
+  UA_LLM_MODEL: z.string().trim().min(1, 'UA_LLM_MODEL must be a non-empty model id').default(DEFAULT_LLM_MODEL),
+  UA_LLM_TIMEOUT_MS: z.coerce.number().int('UA_LLM_TIMEOUT_MS must be an integer').positive('UA_LLM_TIMEOUT_MS must be a positive integer').default(DEFAULT_LLM_TIMEOUT_MS),
 })
+
+/**
+ * Read a simple `KEY=VALUE` dotenv-style file. Returns only defined
+ * non-empty values; comments (`#`) and blank lines are skipped. Values are
+ * trimmed; quotes are not stripped (matching the conservative .env usage
+ * here). Never throws for a missing or unreadable file — callers treat the
+ * result as "no file". Secrets in `.env` stay out of git (see .gitignore).
+ */
+export function loadEnvFile(filePath: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  let raw: string
+  try {
+    raw = fs.readFileSync(filePath, 'utf8')
+  } catch {
+    return out
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed.length === 0 || trimmed.startsWith('#')) continue
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const key = trimmed.slice(0, eq).trim()
+    const value = trimmed.slice(eq + 1).trim()
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && value.length > 0) {
+      out[key] = value
+    }
+  }
+  return out
+}
 
 /**
  * Pure configuration loader. Parses `UA_*` environment variables with Zod and
@@ -111,5 +150,9 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     tokenStorePath: v.UA_TOKEN_STORE,
     markdownMaxBytes: v.UA_MARKDOWN_MAX_BYTES,
     apkMaxBytes: v.UA_APK_MAX_BYTES,
+    llmApiKey: v.UA_LLM_API_KEY && v.UA_LLM_API_KEY.length > 0 ? v.UA_LLM_API_KEY : undefined,
+    llmBaseUrl: v.UA_LLM_BASE_URL,
+    llmModel: v.UA_LLM_MODEL,
+    llmTimeoutMs: v.UA_LLM_TIMEOUT_MS,
   }
 }

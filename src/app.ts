@@ -8,6 +8,7 @@ import { createPathPolicy } from './path-policy.js'
 import { buildManifest } from './manifest.js'
 import { createCachedManifestBuilder } from './manifest-cache.js'
 import { registerRoutes, HEALTH_RATE_LIMIT, RATE_LIMIT_TIME_WINDOW } from './routes.js'
+import { createAskService } from './llm.js'
 
 export type AppConfig = {
   vaultRoot: string
@@ -16,6 +17,11 @@ export type AppConfig = {
   port: number
   markdownMaxBytes: number
   apkMaxBytes: number
+  /** 智能助手 LLM key（服务端持有，未配置时 /v1/ask 返回 503）。 */
+  llmApiKey?: string
+  llmBaseUrl: string
+  llmModel: string
+  llmTimeoutMs: number
 }
 
 /**
@@ -57,8 +63,14 @@ export function createAppLoggerOptions(stream?: DestinationStream): AppLoggerOpt
  * that is NOT listening — `listen` is the caller's job. Creates the token
  * store and path policy from config, wires CORS (allowlisted origins), rate
  * limiting (public IP-limited, authenticated device-keyed), and the routes.
+ *
+ * `deps.fetchImpl` is test-only: it replaces the LLM provider fetch so route
+ * tests never touch the network. Production uses the global fetch.
  */
-export async function buildApp(config: AppConfig): Promise<FastifyInstance> {
+export async function buildApp(
+  config: AppConfig,
+  deps: { fetchImpl?: typeof fetch } = {},
+): Promise<FastifyInstance> {
   const app = Fastify({ logger: createAppLoggerOptions() })
 
   const tokenStore = createTokenStore({ filePath: config.tokenStorePath })
@@ -71,6 +83,14 @@ export async function buildApp(config: AppConfig): Promise<FastifyInstance> {
   // manifest instead of re-walking and re-hashing everything per request.
   // One builder instance is shared by all routes for the app's lifetime.
   const manifestBuilder = createCachedManifestBuilder(config, (c) => buildManifest(c))
+  // 智能助手服务：key 仅存服务端；未配置时 /v1/ask 返回 503，不影响其他路由。
+  const askService = createAskService({
+    apiKey: config.llmApiKey,
+    baseUrl: config.llmBaseUrl,
+    model: config.llmModel,
+    timeoutMs: config.llmTimeoutMs,
+    fetchImpl: deps.fetchImpl,
+  })
 
   await app.register(cors, { origin: CORS_ORIGINS })
   // Root rate-limit instance is opt-in (global: false): only routes declaring
@@ -87,6 +107,7 @@ export async function buildApp(config: AppConfig): Promise<FastifyInstance> {
     tokenStore,
     pathPolicy,
     manifest: () => manifestBuilder.build(),
+    ask: askService,
   })
   return app
 }

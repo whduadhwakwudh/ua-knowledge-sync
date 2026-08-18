@@ -8,6 +8,16 @@ import type { Manifest } from './manifest.js'
 import { createArtifactIndex } from './artifact-index.js'
 import { bearerAuthPlugin } from './auth.js'
 import { createIpLimiter } from './ip-limiter.js'
+import {
+  AskError,
+  MAX_CHUNK_EXCERPT_CHARS,
+  MAX_CHUNK_PATH_CHARS,
+  MAX_CHUNK_TITLE_CHARS,
+  MAX_KNOWLEDGE_CHUNKS,
+  MAX_QUESTION_CHARS,
+  type AskService,
+  type KnowledgeChunk,
+} from './llm.js'
 
 export const DOCUMENT_MIME = 'text/markdown; charset=utf-8'
 export const ARTIFACT_MIME = 'application/vnd.android.package-archive'
@@ -18,12 +28,15 @@ export const HEALTH_RATE_LIMIT = 30
 export const DEVICE_RATE_LIMIT = 300
 /** Pre-auth per-IP ceiling on protected routes; the auth hook runs after it. */
 export const PREAUTH_IP_RATE_LIMIT = 60
+/** Stricter per-device budget for the LLM-backed /v1/ask (heavy upstream call). */
+export const ASK_RATE_LIMIT = 20
 export const RATE_LIMIT_TIME_WINDOW = '1 minute'
 
 export type RouteDeps = {
   pathPolicy: PathPolicy
   tokenStore: TokenStore
   manifest: () => Promise<Manifest>
+  ask: AskService
 }
 
 /**
@@ -234,6 +247,92 @@ function artifactHandler(deps: RouteDeps) {
 }
 
 /**
+ * Validate the /v1/ask body. Returns normalized knowledge chunks or an error
+ * message string. Content limits mirror src/llm.ts; oversized payloads fail
+ * closed with 400 before any upstream call.
+ */
+function parseAskBody(body: unknown): { question: string; knowledge: KnowledgeChunk[] } | { error: string } {
+  if (body === null || typeof body !== 'object') {
+    return { error: 'body must be a JSON object' }
+  }
+  const b = body as { question?: unknown; knowledge?: unknown }
+  if (typeof b.question !== 'string') {
+    return { error: 'question must be a string' }
+  }
+  const question = b.question.trim()
+  if (question.length === 0) {
+    return { error: 'question must not be empty' }
+  }
+  if (question.length > MAX_QUESTION_CHARS) {
+    return { error: `question must not exceed ${MAX_QUESTION_CHARS} characters` }
+  }
+  const knowledge: KnowledgeChunk[] = []
+  if (b.knowledge !== undefined) {
+    if (!Array.isArray(b.knowledge)) {
+      return { error: 'knowledge must be an array' }
+    }
+    if (b.knowledge.length > MAX_KNOWLEDGE_CHUNKS) {
+      return { error: `knowledge must not exceed ${MAX_KNOWLEDGE_CHUNKS} chunks` }
+    }
+    for (const raw of b.knowledge) {
+      if (raw === null || typeof raw !== 'object') {
+        return { error: 'knowledge chunks must be objects' }
+      }
+      const chunk = raw as { title?: unknown; excerpt?: unknown; relativePath?: unknown }
+      if (typeof chunk.title !== 'string' || typeof chunk.excerpt !== 'string' || typeof chunk.relativePath !== 'string') {
+        return { error: 'knowledge chunks need title, excerpt and relativePath strings' }
+      }
+      if (chunk.title.length > MAX_CHUNK_TITLE_CHARS) {
+        return { error: `knowledge title must not exceed ${MAX_CHUNK_TITLE_CHARS} characters` }
+      }
+      if (chunk.excerpt.length > MAX_CHUNK_EXCERPT_CHARS) {
+        return { error: `knowledge excerpt must not exceed ${MAX_CHUNK_EXCERPT_CHARS} characters` }
+      }
+      if (chunk.relativePath.length > MAX_CHUNK_PATH_CHARS) {
+        return { error: `knowledge relativePath must not exceed ${MAX_CHUNK_PATH_CHARS} characters` }
+      }
+      knowledge.push({
+        title: chunk.title,
+        excerpt: chunk.excerpt,
+        relativePath: chunk.relativePath,
+      })
+    }
+  }
+  return { question, knowledge }
+}
+
+function askHandler(deps: RouteDeps) {
+  return async (request: FastifyRequest, reply: FastifyReply) => {
+    const parsed = parseAskBody(request.body)
+    if ('error' in parsed) {
+      return reply.code(400).send({ error: 'invalid_request', detail: parsed.error })
+    }
+    // 问题与知识片段属于用户内容，绝不写入日志；只记录调用结果状态。
+    try {
+      const { answer } = await deps.ask.ask(parsed.question, parsed.knowledge)
+      return reply.code(200).send({ answer })
+    } catch (err) {
+      if (err instanceof AskError) {
+        switch (err.code) {
+          case 'not_configured':
+            return reply.code(503).send({ error: 'assistant_not_configured' })
+          case 'timeout':
+            return reply.code(504).send({ error: 'assistant_timeout' })
+          case 'upstream':
+            return reply.code(502).send({ error: 'assistant_upstream_error' })
+          case 'network':
+            return reply.code(502).send({ error: 'assistant_unavailable' })
+          case 'parse':
+          default:
+            return reply.code(500).send({ error: 'internal_error' })
+        }
+      }
+      return reply.code(500).send({ error: 'internal_error' })
+    }
+  }
+}
+
+/**
  * Route wiring. `/v1/health` is public: it lives at the root scope, a sibling
  * of the auth plugin's encapsulated context, so it is exempt from bearer auth
  * and gets the stricter per-IP limit via route-level config against the root
@@ -281,6 +380,8 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
             authed.get('/v1/manifest', manifestHandler(deps))
             authed.get('/v1/documents/:id', documentHandler(deps))
             authed.get('/v1/artifacts/:id', artifactHandler(deps))
+            // 智能助手：每设备更严格的预算（上游为 LLM 重调用）。
+            authed.post('/v1/ask', { config: { rateLimit: { max: ASK_RATE_LIMIT } } }, askHandler(deps))
           },
         }),
       )
