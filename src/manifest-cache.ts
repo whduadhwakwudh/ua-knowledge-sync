@@ -41,12 +41,13 @@ export type ManifestCacheOptions = {
 /**
  * Matches the manifest builder's candidate filter (manifest.ts `kindFor` +
  * allowlist prefixes): only `wiki/**\/*.md`, `outputs/**\/*.md`,
- * `outputs/**\/*.apk` become manifest entries, so only those files belong in
- * the fingerprint. Files under raw/, books/ or other non-allowlisted
- * directories never affect the manifest and must not invalidate the cache.
+ * `outputs/**\/*.apk`, `raw/**\/*.md` become manifest entries, so only those
+ * files belong in the fingerprint. Files under books/ or other
+ * non-allowlisted directories never affect the manifest and must not
+ * invalidate the cache.
  */
 function isManifestCandidate(relativePath: string): boolean {
-  if (!/^(wiki|outputs)\//.test(relativePath)) return false
+  if (!/^(wiki|outputs|raw)\//.test(relativePath)) return false
   const lower = relativePath.toLowerCase()
   return lower.endsWith('.md') || lower.endsWith('.apk')
 }

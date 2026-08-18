@@ -11,6 +11,7 @@ export const RULES = [
   { prefix: 'wiki/', extension: '.md', kind: 'document' },
   { prefix: 'outputs/', extension: '.md', kind: 'document' },
   { prefix: 'outputs/', extension: '.apk', kind: 'artifact' },
+  { prefix: 'raw/', extension: '.md', kind: 'document' },
 ] as const
 
 export type AllowedKind = 'document' | 'artifact'

@@ -54,13 +54,11 @@ describe('computeVaultFingerprint', () => {
     const afterRemove = await computeVaultFingerprint(vault)
     expect(afterRemove).not.toBe(afterAdd)
 
-    // raw/ is not allowlisted; adding a file there must not change the
-    // fingerprint (walkVaultFiles only surfaces wiki/outputs candidates that
-    // the policy would accept, but raw/ files are excluded by kindFor at
-    // manifest build; the fingerprint must stay stable for them).
+    // raw/ is allowlisted since the evidence-layer sync; adding a raw file
+    // must change the fingerprint (raw/**\/*.md are manifest candidates).
     await fs.promises.writeFile(path.join(vault, 'raw', 'extra.md'), '# E\n', 'utf8')
     const afterRawAdd = await computeVaultFingerprint(vault)
-    expect(afterRawAdd).toBe(afterRemove)
+    expect(afterRawAdd).not.toBe(afterRemove)
   })
 
   it('is deterministic for an unchanged vault', async () => {

@@ -30,7 +30,7 @@ async function makeVault(): Promise<string> {
   await fs.promises.writeFile(path.join(root, 'outputs', 'report.md'), '# Report\n\nsome body text here\n')
   await fs.promises.writeFile(path.join(root, 'outputs', 'app.apk'), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x01, 0x02]))
   // Files that must never be manifest entries:
-  await fs.promises.writeFile(path.join(root, 'raw', 'blocked.md'), '# blocked\n')
+  await fs.promises.writeFile(path.join(root, 'raw', 'note.md'), '# Raw note\n')
   await fs.promises.writeFile(path.join(root, 'wiki', '.hidden.md'), '# hidden\n')
   await fs.promises.writeFile(path.join(root, 'wiki', '_tmp_scratch.md'), '# tmp\n')
   await fs.promises.writeFile(path.join(root, 'wiki', '.git', 'config.md'), '# git config\n')
@@ -55,6 +55,7 @@ function configFor(vaultRoot: string): AppConfig {
 const EXPECTED_PATHS = [
   'outputs/app.apk',
   'outputs/report.md',
+  'raw/note.md',
   'wiki/empty-fm-title.md',
   'wiki/frontmatter.md',
   'wiki/h1-only.md',
@@ -73,26 +74,28 @@ function entryByPath(m: Manifest, relativePath: string): ManifestEntry {
 }
 
 describe('buildManifest: allowlist coverage', () => {
-  it('includes exactly the allowlisted files and excludes raw/_tmp/hidden/.git entries', async () => {
+  it('includes exactly the allowlisted files and excludes _tmp/hidden/.git entries', async () => {
     const manifest = await buildManifest(configFor(await makeVault()))
     const paths = manifest.entries.map((e) => e.relativePath)
     expect(paths).toEqual([...EXPECTED_PATHS])
-    expect(paths.some((p) => p.startsWith('raw/'))).toBe(false)
+    // raw/ 已加入允许列表：raw 的 Markdown 作为 document 同步。
+    expect(paths.some((p) => p.startsWith('raw/'))).toBe(true)
     expect(paths.some((p) => p.includes('.hidden'))).toBe(false)
     expect(paths.some((p) => p.includes('_tmp'))).toBe(false)
     expect(paths.some((p) => p.includes('.git'))).toBe(false)
   })
 
-  it('runs against the shared fixture vault and yields exactly its three allowlisted files', async () => {
+  it('runs against the shared fixture vault and yields exactly its four allowlisted files', async () => {
     const manifest = await buildManifest(configFor(SHARED_VAULT))
     expect(manifest.entries.map((e) => e.relativePath).sort()).toEqual([
       'outputs/app.apk',
       'outputs/report.md',
+      'raw/note.md',
       'wiki/Allowed.md',
     ])
     expect(manifest.entries.find((e) => e.relativePath === 'outputs/app.apk')?.kind).toBe('artifact')
     expect(manifest.entries.find((e) => e.relativePath === 'wiki/Allowed.md')?.kind).toBe('document')
-    expect(manifest.entries.some((e) => e.relativePath.startsWith('raw/'))).toBe(false)
+    expect(manifest.entries.find((e) => e.relativePath === 'raw/note.md')?.kind).toBe('document')
   })
 })
 

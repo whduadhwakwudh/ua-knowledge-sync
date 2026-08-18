@@ -58,6 +58,7 @@ describe('RULES allowlist', () => {
       { prefix: 'wiki/', extension: '.md', kind: 'document' },
       { prefix: 'outputs/', extension: '.md', kind: 'document' },
       { prefix: 'outputs/', extension: '.apk', kind: 'artifact' },
+      { prefix: 'raw/', extension: '.md', kind: 'document' },
     ])
   })
 })
@@ -85,6 +86,12 @@ describe('resolve: allowed paths', () => {
     const r = await makePolicy().resolve('outputs/app.apk', 'artifact')
     expect(r.relativePath).toBe('outputs/app.apk')
     expect(r.kind).toBe('artifact')
+  })
+
+  it('resolves raw Markdown as document (evidence layer is synced read-only)', async () => {
+    const r = await makePolicy().resolve('raw/note.md', 'document')
+    expect(r.relativePath).toBe('raw/note.md')
+    expect(r.kind).toBe('document')
   })
 
   it('normalizes backslashes to forward slashes and keeps the original name', async () => {
@@ -137,8 +144,8 @@ describe('resolve: traversal and absolute input rejection', () => {
 
 describe('resolve: outside the exact allowlist', () => {
   const cases: Array<[string, string, string]> = [
-    ['raw root', 'raw/blocked.md', 'not_allowed'],
     ['books root', 'books/x.md', 'not_allowed'],
+    ['docs root', 'docs/x.md', 'not_allowed'],
     ['no root prefix', 'Allowed.md', 'not_allowed'],
     ['unknown extension', 'wiki/Allowed.txt', 'not_allowed'],
     ['no extension', 'wiki/Allowed', 'not_allowed'],
