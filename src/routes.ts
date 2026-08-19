@@ -16,9 +16,12 @@ import {
   MAX_CHUNK_EXCERPT_CHARS,
   MAX_CHUNK_PATH_CHARS,
   MAX_CHUNK_TITLE_CHARS,
+  MAX_HISTORY_ITEM_CHARS,
+  MAX_HISTORY_ITEMS,
   MAX_KNOWLEDGE_CHUNKS,
   MAX_QUESTION_CHARS,
   type AskService,
+  type ChatHistoryItem,
   type KnowledgeChunk,
 } from './llm.js'
 
@@ -369,15 +372,15 @@ function artifactHandler(deps: RouteDeps) {
 }
 
 /**
- * Validate the /v1/ask body. Returns normalized knowledge chunks or an error
- * message string. Content limits mirror src/llm.ts; oversized payloads fail
- * closed with 400 before any upstream call.
+ * Validate the /v1/ask body. Returns normalized question/knowledge/history or
+ * an error message string. Content limits mirror src/llm.ts; oversized
+ * payloads fail closed with 400 before any upstream call.
  */
-function parseAskBody(body: unknown): { question: string; knowledge: KnowledgeChunk[] } | { error: string } {
+function parseAskBody(body: unknown): { question: string; knowledge: KnowledgeChunk[]; history: ChatHistoryItem[] } | { error: string } {
   if (body === null || typeof body !== 'object') {
     return { error: 'body must be a JSON object' }
   }
-  const b = body as { question?: unknown; knowledge?: unknown }
+  const b = body as { question?: unknown; knowledge?: unknown; history?: unknown }
   if (typeof b.question !== 'string') {
     return { error: 'question must be a string' }
   }
@@ -420,7 +423,33 @@ function parseAskBody(body: unknown): { question: string; knowledge: KnowledgeCh
       })
     }
   }
-  return { question, knowledge }
+  // 对话历史：可选，[{role:'user'|'assistant', content}]，服务端兜底校验上限。
+  const history: ChatHistoryItem[] = []
+  if (b.history !== undefined) {
+    if (!Array.isArray(b.history)) {
+      return { error: 'history must be an array' }
+    }
+    if (b.history.length > MAX_HISTORY_ITEMS) {
+      return { error: `history must not exceed ${MAX_HISTORY_ITEMS} items` }
+    }
+    for (const raw of b.history) {
+      if (raw === null || typeof raw !== 'object') {
+        return { error: 'history items must be objects' }
+      }
+      const item = raw as { role?: unknown; content?: unknown }
+      if (item.role !== 'user' && item.role !== 'assistant') {
+        return { error: 'history role must be user or assistant' }
+      }
+      if (typeof item.content !== 'string' || item.content.trim().length === 0) {
+        return { error: 'history content must be a non-empty string' }
+      }
+      if (item.content.length > MAX_HISTORY_ITEM_CHARS) {
+        return { error: `history content must not exceed ${MAX_HISTORY_ITEM_CHARS} characters` }
+      }
+      history.push({ role: item.role, content: item.content })
+    }
+  }
+  return { question, knowledge, history }
 }
 
 function askHandler(deps: RouteDeps) {
@@ -429,9 +458,9 @@ function askHandler(deps: RouteDeps) {
     if ('error' in parsed) {
       return reply.code(400).send({ error: 'invalid_request', detail: parsed.error })
     }
-    // 问题与知识片段属于用户内容，绝不写入日志；只记录调用结果状态。
+    // 问题/知识/历史均属用户内容，绝不写入日志；只记录调用结果状态。
     try {
-      const { answer } = await deps.ask.ask(parsed.question, parsed.knowledge)
+      const { answer } = await deps.ask.ask(parsed.question, parsed.knowledge, parsed.history)
       return reply.code(200).send({ answer })
     } catch (err) {
       if (err instanceof AskError) {

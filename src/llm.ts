@@ -18,6 +18,12 @@ export type KnowledgeChunk = {
   relativePath: string
 }
 
+/** 对话历史中的一条消息（客户端当前对话的前序轮次）。 */
+export type ChatHistoryItem = {
+  role: 'user' | 'assistant'
+  content: string
+}
+
 export type AskResult = {
   answer: string
 }
@@ -38,7 +44,7 @@ export class AskError extends Error {
 }
 
 export type AskService = {
-  ask(question: string, knowledge: KnowledgeChunk[]): Promise<AskResult>
+  ask(question: string, knowledge: KnowledgeChunk[], history?: ChatHistoryItem[]): Promise<AskResult>
 }
 
 export type AskServiceOptions = {
@@ -55,6 +61,9 @@ export const MAX_KNOWLEDGE_CHUNKS = 10
 export const MAX_CHUNK_TITLE_CHARS = 200
 export const MAX_CHUNK_EXCERPT_CHARS = 1_000
 export const MAX_CHUNK_PATH_CHARS = 300
+/** 历史消息上限：避免上下文无限膨胀（配合客户端裁剪，服务端兜底拒绝）。 */
+export const MAX_HISTORY_ITEMS = 20
+export const MAX_HISTORY_ITEM_CHARS = 4_000
 
 export function systemPrompt(): string {
   return (
@@ -90,12 +99,25 @@ export function createAskService(options: AskServiceOptions): AskService {
   const timeoutMs = options.timeoutMs ?? 60_000
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`
 
-  async function ask(question: string, knowledge: KnowledgeChunk[]): Promise<AskResult> {
+  async function ask(question: string, knowledge: KnowledgeChunk[], history: ChatHistoryItem[] = []): Promise<AskResult> {
     if (!options.apiKey) {
       throw new AskError('not_configured', 'LLM API key is not configured')
     }
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
+    // 历史消息透传：过滤非法项，保证只出现 user/assistant 的合法轮次。
+    const historyMessages = Array.isArray(history)
+      ? history
+          .filter(
+            (m): m is ChatHistoryItem =>
+              m !== null &&
+              typeof m === 'object' &&
+              (m.role === 'user' || m.role === 'assistant') &&
+              typeof m.content === 'string' &&
+              m.content.trim().length > 0,
+          )
+          .map((m) => ({ role: m.role, content: m.content }))
+      : []
     let response: Response
     try {
       response = await fetchImpl(endpoint, {
@@ -111,6 +133,7 @@ export function createAskService(options: AskServiceOptions): AskService {
           max_tokens: 2_000,
           messages: [
             { role: 'system', content: systemPrompt() },
+            ...historyMessages,
             { role: 'user', content: composeUserContent(question, knowledge) },
           ],
         }),

@@ -129,6 +129,65 @@ describe('POST /v1/ask', () => {
     expect(messages[1].content).toContain('wiki/index.md')
   })
 
+  it('interleaves conversation history between system and the current question', async () => {
+    let sentBody: unknown = null
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      sentBody = JSON.parse(String(init.body))
+      return new Response(JSON.stringify({ choices: [{ message: { content: '承接上文。' } }] }), { status: 200 })
+    }) as unknown as typeof fetch
+    const { app, token } = await makeApp({ llmApiKey: 'k', fetchImpl })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/ask',
+      headers: bearer(token),
+      payload: {
+        question: '那 outputs 呢？',
+        history: [
+          { role: 'user', content: '介绍一下知识库' },
+          { role: 'assistant', content: '知识库在 wiki/ 下。' },
+        ],
+      },
+    })
+    expect(res.statusCode).toBe(200)
+    const messages = (sentBody as { messages: { role: string; content: string }[] }).messages
+    expect(messages.length).toBe(4) // system + 2 历史 + 当前问题
+    expect(messages[0].role).toBe('system')
+    expect(messages[1]).toEqual({ role: 'user', content: '介绍一下知识库' })
+    expect(messages[2]).toEqual({ role: 'assistant', content: '知识库在 wiki/ 下。' })
+    expect(messages[3].role).toBe('user')
+    expect(messages[3].content).toContain('那 outputs 呢？')
+  })
+
+  it('rejects malformed history entries with 400', async () => {
+    const { app, token } = await makeApp({ llmApiKey: 'k' })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/ask',
+      headers: bearer(token),
+      payload: {
+        question: 'hi',
+        history: [{ role: 'system', content: '非法角色' }],
+      },
+    })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error).toBe('invalid_request')
+  })
+
+  it('rejects more than 20 history items with 400', async () => {
+    const { app, token } = await makeApp({ llmApiKey: 'k' })
+    const history = Array.from({ length: 21 }, (_, i) => ({
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `第 ${i} 条`,
+    }))
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/ask',
+      headers: bearer(token),
+      payload: { question: 'hi', history },
+    })
+    expect(res.statusCode).toBe(400)
+  })
+
   it('rejects an empty question with 400', async () => {
     const { app, token } = await makeApp({ llmApiKey: 'k' })
     const res = await app.inject({
