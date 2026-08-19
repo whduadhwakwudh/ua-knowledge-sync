@@ -181,22 +181,23 @@ describe('deployment scripts (static safety)', () => {
     expect(content).toMatch(/\/Delete/i)
   })
 
-  it('start-hidden.vbs launches the server hidden with the full runtime env and no token literal', () => {
+  it('start-hidden.vbs launches the server hidden with no hard-coded machine paths or token literal', () => {
     const content = deployed['start-hidden.vbs']
-    expect(content).toContain('UA_VAULT_ROOT')
-    expect(content).toContain('UA_TOKEN_STORE')
-    expect(content).toContain('UA_BIND_HOST')
-    expect(content).toContain('UA_PORT')
-    expect(content).toContain('D:\\ua-knowledge-sync\\runtime\\devices.json')
-    expect(content).toContain('127.0.0.1')
-    expect(content).toContain('8790')
-    // dist build entry: "node D:\ua-knowledge-sync\dist\server.js"
+    // 配置已外置化到 .env：启动脚本不再设置机器特定环境变量、不硬编码
+    // vault/运行时路径（部署目录由脚本自身位置推导），公开仓库零个人路径。
+    expect(content).not.toContain('env.Item')
+    expect(content).not.toContain('devices.json')
+    // 不含任何盘符绝对路径（部署目录由脚本位置推导）。
+    expect(content).not.toMatch(/[A-Za-z]:\\/)
+    expect(content).toContain('GetParentFolderName')
     expect(content).toContain('dist\\server.js')
     // Hidden launch mechanics: windowStyle 0 (or an equivalent marker).
     expect(content).toMatch(/windowStyle/i)
     expect(content).toMatch(/WINDOW_HIDDEN/i)
     // The VBS must carry no token-shaped literal at all — not even a prefix.
     expect(content).not.toContain('uak_')
+    // 公开仓库零个人路径：不含 vault 名/本地盘符专用路径。
+    expect(content).not.toContain('个人知识库')
   })
 
   it('start-hidden.vbs is stored as UTF-16 LE with BOM (WSH requirement for non-ASCII vault paths)', () => {
@@ -211,7 +212,7 @@ describe('deployment scripts (static safety)', () => {
     expect(content).toContain('UA_DEVICE_TOKEN')
     expect(content).toContain('dsh-regression.ps1')
     // The smoke target origin must be parameterized with this default.
-    expect(content).toContain('kb-api.ghhvn22.online')
+    expect(content).toContain('kb-api.example.com')
     const outputStatement = /Write-|echo|Out-|Console|Format-/i
     const lines = content.split(/\r?\n/)
     for (let i = 0; i < lines.length; i++) {

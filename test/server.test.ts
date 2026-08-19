@@ -200,7 +200,7 @@ describe('scripts/dsh-regression.ps1 (present, read-only, not executed)', () => 
   it('exists and contains the three required checks', async () => {
     const ps1 = await fs.promises.readFile(DSH_REGRESSION_SCRIPT, 'utf8')
     expect(ps1).toContain('_gateway/health')
-    expect(ps1).toContain('dsh.ghhvn22.online')
+    expect(ps1).toContain('dsh.example.com')
     expect(ps1).toContain('dsh-gateway')
   })
 

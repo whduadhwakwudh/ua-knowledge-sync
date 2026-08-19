@@ -7,7 +7,7 @@
 
 - **生产部署目录（服务主目录，必须是 ASCII 路径）**：`D:\ua-knowledge-sync`
   - 代码、`dist\server.js`、`runtime\devices.json`、`runtime\server.out.log`、`runtime\server.err.log` 都位于此。
-- **开发 worktree（非 ASCII 路径）**：`D:\个人知识库\.worktrees\ua-knowledge-sync`
+- **开发 worktree（非 ASCII 路径）**：`D:\vault\.worktrees\ua-knowledge-sync`
   - 仅用于开发与测试，**不用于生产部署**。计划任务、`start-hidden.vbs`、日志重定向一律引用 `D:\ua-knowledge-sync`，绝不指向 worktree。
 - 服务以 `node D:\ua-knowledge-sync\dist\server.js` 运行，仅绑定回环 `127.0.0.1:8790`。
 
@@ -17,7 +17,7 @@
 
 | 变量 | 说明 |
 |---|---|
-| `UA_VAULT_ROOT` | 必填。vault 根目录，真实路径：`D:\个人知识库`（仅路径，非机密） |
+| `UA_VAULT_ROOT` | 必填。vault 根目录，真实路径：`D:\vault`（仅路径，非机密） |
 | `UA_TOKEN_STORE` | 设备令牌库，默认 `./runtime/devices.json`；自启脚本固定为 `D:\ua-knowledge-sync\runtime\devices.json` |
 | `UA_BIND_HOST` | 仅回环：`127.0.0.1`（服务启动时拒绝非回环绑定） |
 | `UA_PORT` | 默认 `8790`；严禁 `8787` / `3080`（DSH 占用，启动即被拒绝） |
@@ -55,7 +55,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\ua-knowledge-sync\scripts
 
 ```powershell
 cd D:\ua-knowledge-sync
-$env:UA_VAULT_ROOT    = 'D:\个人知识库'
+$env:UA_VAULT_ROOT    = 'D:\vault'
 $env:UA_TOKEN_STORE   = 'D:\ua-knowledge-sync\runtime\devices.json'
 $env:UA_BIND_HOST     = '127.0.0.1'
 $env:UA_PORT          = '8790'
@@ -100,7 +100,7 @@ npm run token -- revoke --id <device-id>     # 撤销设备
 
 ## 7. 公网烟雾测试 public-smoke
 
-`scripts\public-smoke.ps1` 是**只读**端到端冒烟测试（默认目标 `https://kb-api.ghhvn22.online`）：
+`scripts\public-smoke.ps1` 是**只读**端到端冒烟测试（默认目标 `https://kb-api.example.com`）：
 
 ```powershell
 $env:UA_DEVICE_TOKEN = '<你的设备令牌>'
@@ -144,7 +144,7 @@ DeepSeek Harness 拥有端口 **8787**（网关）与 **3080**（Web UI），并
 
 ## 11. 部署脚本注意事项（2026-08-17 实测）
 
-- **`start-hidden.vbs` 必须是 UTF-16 LE + BOM 编码**。WSH 的 VBScript 引擎不认 UTF-8 BOM（cscript 报"无效字符"），而本文件含非 ASCII vault 路径（`D:\个人知识库`）。若被误存为 UTF-8，自启将完全失效；静态测试 `test/public-smoke.static.test.ts` 有编码断言（首两字节 `FF FE`）防止回归。
+- **`start-hidden.vbs` 必须是 UTF-16 LE + BOM 编码**。WSH 的 VBScript 引擎不认 UTF-8 BOM（cscript 报"无效字符"），而本文件含非 ASCII vault 路径（`D:\vault`）。若被误存为 UTF-8，自启将完全失效；静态测试 `test/public-smoke.static.test.ts` 有编码断言（首两字节 `FF FE`）防止回归。
 - 修改 VBS 时请保持 UTF-16 LE + BOM；可用 `node -e` 或 PowerShell 写入时指定 `UnicodeEncoding($false, $true)`。
 
 ## 12. 响应头与 manifest 缓存行为

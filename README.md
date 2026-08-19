@@ -19,6 +19,7 @@ requires a device token (`Authorization: Bearer <token>`).
 | `GET /v1/manifest`       | bearer | Deterministic manifest of vault documents and artifacts        |
 | `GET /v1/documents/:id`  | bearer | One Markdown document, streamed with ETag / byte-range support |
 | `GET /v1/artifacts/:id`  | bearer | One artifact (e.g. APK), streamed with ETag / byte-range support |
+| `POST /v1/ask`           | bearer | Knowledge-base assistant: composes the prompt with client-supplied context chunks and proxies to an OpenAI-compatible LLM |
 
 Route 404s are generic — no path or policy detail is ever echoed. Tokens are
 stored as SHA-256 hashes only; the plaintext token is printed once at creation.
@@ -33,8 +34,14 @@ stored as SHA-256 hashes only; the plaintext token is printed once at creation.
 | `UA_PORT`               | no       | `8790`                  | Never `8787` or `3080` (DSH-protected).             |
 | `UA_MARKDOWN_MAX_BYTES` | no       | `5242880`               | Per-document size limit (5 MB).                    |
 | `UA_APK_MAX_BYTES`      | no       | `262144000`             | Per-artifact size limit (250 MB).                  |
+| `UA_LLM_API_KEY`        | no       | —                       | LLM provider key; without it `/v1/ask` returns 503.|
+| `UA_LLM_BASE_URL`       | no       | `https://api.deepseek.com` | OpenAI-compatible chat completions base URL.    |
+| `UA_LLM_MODEL`          | no       | `deepseek-chat`         | Model id for the assistant.                        |
+| `UA_LLM_TIMEOUT_MS`     | no       | `60000`                 | LLM upstream timeout.                              |
 
-See `.env.example` for a commented template.
+All `UA_*` variables can be supplied via environment or a `.env` file next to
+the deploy directory (explicit environment values win). See `.env.example` for
+a commented template.
 
 ## Build, test, run
 

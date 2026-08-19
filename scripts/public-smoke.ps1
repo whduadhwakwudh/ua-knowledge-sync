@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
   public-smoke.ps1 - read-only end-to-end smoke test for the public knowledge
-  API origin (default https://kb-api.ghhvn22.online).
+  API origin (default https://kb-api.example.com).
 
   Runs the DSH no-regression guard FIRST (scripts/dsh-regression.ps1), then
   verifies against the configured API base URL:
@@ -22,12 +22,23 @@
 
 [CmdletBinding()]
 param(
-    [string]$ApiBaseUrl = 'https://kb-api.ghhvn22.online'
+    # 默认从 <repo-root>/.env 的 UA_API_ORIGIN 读取生产公网域名；缺省用示例占位。
+    [string]$ApiBaseUrl = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $script:failed = $false
 $script:checkDetail = ''
+
+if (-not $ApiBaseUrl) {
+    $envFile = Join-Path (Split-Path $PSScriptRoot -Parent) '.env'
+    if (Test-Path $envFile) {
+        foreach ($line in Get-Content $envFile) {
+            if ($line -match '^UA_API_ORIGIN=(.+)$') { $ApiBaseUrl = $Matches[1].Trim(); break }
+        }
+    }
+}
+if (-not $ApiBaseUrl) { $ApiBaseUrl = 'https://kb-api.example.com' }
 
 # ---------------------------------------------------------------------------
 # Check 0: DSH no-regression guard FIRST. The guard is read-only; the actual

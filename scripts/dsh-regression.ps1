@@ -17,6 +17,18 @@ param()
 $ErrorActionPreference = 'Stop'
 $script:failed = $false
 
+# 公开仓库不含真实域名：从 <repo-root>/.env 读取 UA_DSH_ORIGIN（生产部署时
+# 填入真实公网域名），缺省用示例占位。测试断言依赖默认占位值。
+function Get-DotEnvValue([string]$key) {
+    $envFile = Join-Path (Split-Path $PSScriptRoot -Parent) '.env'
+    if (Test-Path $envFile) {
+        foreach ($line in Get-Content $envFile) {
+            if ($line -match "^$([regex]::Escape($key))=(.+)$") { return $Matches[1].Trim() }
+        }
+    }
+    return $null
+}
+
 function Test-Check {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
@@ -44,8 +56,10 @@ Test-Check -Name 'local DSH gateway health (http://127.0.0.1:8787/_gateway/healt
 }
 
 # Check 2: the public DSH gateway origin answers HTTP 200 to its login page.
-Test-Check -Name 'public DSH gateway origin (https://dsh.ghhvn22.online/_gateway/login)' -Body {
-    $code = (& curl.exe -sS --max-time 25 -o NUL -w '%{http_code}' 'https://dsh.ghhvn22.online/_gateway/login?next=%2F')
+$dshOrigin = Get-DotEnvValue 'UA_DSH_ORIGIN'
+if (-not $dshOrigin) { $dshOrigin = 'https://dsh.example.com' }
+Test-Check -Name "public DSH gateway origin ($dshOrigin/_gateway/login)" -Body {
+    $code = (& curl.exe -sS --max-time 25 -o NUL -w '%{http_code}' "$dshOrigin/_gateway/login?next=%2F")
     $code -eq '200'
 }
 
