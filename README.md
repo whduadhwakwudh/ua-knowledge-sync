@@ -5,8 +5,15 @@ knowledge base). It publishes a deterministic manifest of vault documents and
 artifacts and serves their bytes over authenticated HTTP — it never writes to
 the vault.
 
-The service is strictly **localhost-only**: it refuses to bind a non-loopback
-address and refuses the DSH-protected ports (8787 / 3080).
+The service defaults to **localhost-only** and refuses the DSH-protected
+ports (8787 / 3080). For LAN self-hosting (a phone on the same Wi-Fi) set
+`UA_BIND_HOST=0.0.0.0` — see the setup guide below.
+
+## Quick start（零基础自建，中文）
+
+小白从零搭建"电脑跑服务器 + 手机看自己笔记"的完整图文步骤：
+[小白自建知识库服务器指南](docs/小白自建服务器指南.md)
+（需要 Windows + Node.js，约 30 分钟，全程照做即可。）
 
 ## Routes
 

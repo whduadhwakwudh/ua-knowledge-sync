@@ -50,13 +50,18 @@ export class ConfigError extends Error {
  * opened. `host` is optional so config loading can enforce just the port rule
  * (a non-loopback host stays a startup concern), while server entry passes
  * both. Error messages never echo the offending port or host.
+ *
+ * `0.0.0.0` is allowed for LAN self-hosting (a phone on the same Wi-Fi can
+ * reach the API over http). The vault stays read-only and bearer-token
+ * authenticated, but traffic is unencrypted on the LAN — the ops guide warns
+ * to only use this on a trusted network.
  */
 export function validateBind(port: number, host?: string): void {
   if (PROTECTED_PORTS.some((p) => p === port)) {
     throw new ConfigError('protected_port', 'UA_PORT must not be a DSH-protected port')
   }
-  if (host !== undefined && !isLoopbackHost(host)) {
-    throw new ConfigError('non_loopback_host', 'UA_BIND_HOST must be a loopback address')
+  if (host !== undefined && host.trim().toLowerCase() !== '0.0.0.0' && !isLoopbackHost(host)) {
+    throw new ConfigError('non_loopback_host', 'UA_BIND_HOST must be a loopback address or 0.0.0.0')
   }
 }
 

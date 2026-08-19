@@ -111,11 +111,9 @@ describe('validateBind', () => {
     expect(configErrorCode(() => validateBind(3080, DEFAULT_HOST))).toBe('protected_port')
   })
 
-  it('rejects a public IPv4 bind with code non_loopback_host', () => {
-    expect(configErrorCode(() => validateBind(8790, '0.0.0.0'))).toBe('non_loopback_host')
-  })
-
-  it('rejects a public IPv6 bind with code non_loopback_host', () => {
+  it('allows 0.0.0.0 for LAN self-hosting but rejects other public binds', () => {
+    expect(() => validateBind(8790, '0.0.0.0')).not.toThrow()
+    expect(configErrorCode(() => validateBind(8790, '192.168.1.10'))).toBe('non_loopback_host')
     expect(configErrorCode(() => validateBind(8790, '2001:db8::1'))).toBe('non_loopback_host')
   })
 
@@ -153,7 +151,7 @@ describe('startServer', () => {
   })
 
   it('rejects a public bind host before listening', async () => {
-    await expect(startServer({ ...VALID_CONFIG, bindHost: '0.0.0.0' })).rejects.toMatchObject({
+    await expect(startServer({ ...VALID_CONFIG, bindHost: '192.168.1.10' })).rejects.toMatchObject({
       code: 'non_loopback_host',
     })
   })
@@ -174,7 +172,7 @@ describe('main (server entry)', () => {
 
   it('refuses startup on a non-loopback bind host and exits nonzero without listening', async () => {
     const lines: string[] = []
-    const code = await main({ UA_VAULT_ROOT: 'C:/vault', UA_BIND_HOST: '0.0.0.0' }, { stderr: (l) => lines.push(l) })
+    const code = await main({ UA_VAULT_ROOT: 'C:/vault', UA_BIND_HOST: '192.168.1.10' }, { stderr: (l) => lines.push(l) })
     expect(code).toBe(1)
     expect(lines).toEqual(['server failed to start'])
   })
