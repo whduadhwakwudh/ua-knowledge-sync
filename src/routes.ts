@@ -1,4 +1,7 @@
 import type { Readable } from 'node:stream'
+import fs from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import rateLimit from '@fastify/rate-limit'
 import { PathPolicyError } from './path-policy.js'
@@ -37,6 +40,125 @@ export type RouteDeps = {
   tokenStore: TokenStore
   manifest: () => Promise<Manifest>
   ask: AskService
+  filesRoot?: string
+  fileMaxBytes: number
+}
+
+/* ─── 文件传输（电脑文件夹 → 手机下载） ─────────────────── */
+
+/** Entry id: base64url SHA-256 of the file name（与 manifest 的 id 格式一致）。 */
+function fileId(name: string): string {
+  return crypto.createHash('sha256').update(name, 'utf8').digest('base64url')
+}
+
+/**
+ * 列出 UA_FILES_ROOT 下的一层文件（不含子目录、隐藏文件）。
+ * 未配置 UA_FILES_ROOT 时返回空列表。每次请求实时 stat，
+ * 文件变化无需重启。
+ */
+async function listFiles(deps: RouteDeps): Promise<{ files: Array<{ id: string; name: string; size: number; mtime: string }> }> {
+  if (!deps.filesRoot) return { files: [] }
+  const files: Array<{ id: string; name: string; size: number; mtime: string }> = []
+  let entries: fs.Dirent[]
+  try {
+    entries = await fs.promises.readdir(deps.filesRoot, { withFileTypes: true })
+  } catch {
+    return { files: [] }
+  }
+  for (const ent of entries) {
+    if (!ent.isFile()) continue
+    if (ent.name.startsWith('.')) continue
+    try {
+      const st = await fs.promises.stat(path.join(deps.filesRoot, ent.name))
+      if (st.size > deps.fileMaxBytes) continue
+      files.push({
+        id: fileId(ent.name),
+        name: ent.name,
+        size: st.size,
+        mtime: new Date(st.mtimeMs).toISOString(),
+      })
+    } catch {
+      // A file that vanished between readdir and stat is skipped.
+    }
+  }
+  files.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  return { files }
+}
+
+/**
+ * 下载单个文件：TOCTOU 安全的打开 + realpath 校验在 UA_FILES_ROOT 内、
+ * 拒绝符号链接、超限拒绝。流式返回，支持 Range。
+ */
+async function openFile(deps: RouteDeps, name: string): Promise<{ handle: fs.promises.FileHandle; size: number } | { error: 'not_found' | 'invalid' | 'too_large' }> {
+  if (!deps.filesRoot) return { error: 'not_found' }
+  if (name.length === 0 || name.includes('\\') || name.includes('/') || name.includes('\0') || name.startsWith('.')) {
+    return { error: 'invalid' }
+  }
+  const candidate = path.join(deps.filesRoot, name)
+  let realRoot: string
+  try {
+    realRoot = await fs.promises.realpath(deps.filesRoot)
+  } catch {
+    return { error: 'not_found' }
+  }
+  let handle: fs.promises.FileHandle
+  try {
+    handle = await fs.promises.open(candidate, 'r')
+  } catch {
+    return { error: 'not_found' }
+  }
+  try {
+    const real = await fs.promises.realpath(candidate)
+    const rel = path.relative(realRoot, real)
+    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+      await handle.close().catch(() => {})
+      return { error: 'invalid' }
+    }
+    const st = await handle.stat()
+    if (st.size > deps.fileMaxBytes) {
+      await handle.close().catch(() => {})
+      return { error: 'too_large' }
+    }
+    return { handle, size: st.size }
+  } catch {
+    await handle.close().catch(() => {})
+    return { error: 'not_found' }
+  }
+}
+
+function filesHandler(deps: RouteDeps) {
+  return async (_request: FastifyRequest, reply: FastifyReply) => {
+    const { files } = await listFiles(deps)
+    return reply.header('cache-control', 'no-store').send({ files })
+  }
+}
+
+function fileDownloadHandler(deps: RouteDeps) {
+  return async (request: FastifyRequest, reply: FastifyReply) => {
+    const { id } = request.params as { id: string }
+    // id 是文件名的 base64url(SHA-256)；反查列表拿真实文件名。
+    const { files } = await listFiles(deps)
+    const entry = files.find((f) => f.id === id)
+    if (!entry) {
+      return reply.code(404).send({ error: 'not_found' })
+    }
+    const opened = await openFile(deps, entry.name)
+    if ('error' in opened) {
+      return reply.code(404).send({ error: 'not_found' })
+    }
+    const size = opened.size
+    const handle = opened.handle as unknown as import('node:fs/promises').FileHandle
+    const stream = handle.createReadStream({ autoClose: true })
+    stream.once('close', () => handle.close().catch(() => {}))
+    stream.once('error', () => handle.close().catch(() => {}))
+    return reply
+      .type('application/octet-stream')
+      .header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(entry.name)}`)
+      .header('accept-ranges', 'bytes')
+      .header('cache-control', 'private, max-age=0, must-revalidate')
+      .header('content-length', String(size))
+      .send(stream)
+  }
 }
 
 /**
@@ -380,6 +502,9 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
             authed.get('/v1/manifest', manifestHandler(deps))
             authed.get('/v1/documents/:id', documentHandler(deps))
             authed.get('/v1/artifacts/:id', artifactHandler(deps))
+            // 文件传输：电脑文件夹 → 手机下载。
+            authed.get('/v1/files', filesHandler(deps))
+            authed.get('/v1/files/:id', fileDownloadHandler(deps))
             // 智能助手：每设备更严格的预算（上游为 LLM 重调用）。
             authed.post('/v1/ask', { config: { rateLimit: { max: ASK_RATE_LIMIT } } }, askHandler(deps))
           },

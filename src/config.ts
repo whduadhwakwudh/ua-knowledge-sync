@@ -11,6 +11,7 @@ export const DEFAULT_APK_MAX_BYTES = 250 * 1024 * 1024 // 250 MB
 export const DEFAULT_LLM_BASE_URL = 'https://api.deepseek.com'
 export const DEFAULT_LLM_MODEL = 'deepseek-chat'
 export const DEFAULT_LLM_TIMEOUT_MS = 60_000
+export const DEFAULT_FILE_MAX_BYTES = 500 * 1024 * 1024 // 500 MB
 
 /**
  * Ports owned by the DeepSeek Harness host. The knowledge API must NEVER bind
@@ -92,6 +93,9 @@ const envSchema = z.object({
   UA_LLM_BASE_URL: z.string().trim().min(1, 'UA_LLM_BASE_URL must be a non-empty URL').default(DEFAULT_LLM_BASE_URL),
   UA_LLM_MODEL: z.string().trim().min(1, 'UA_LLM_MODEL must be a non-empty model id').default(DEFAULT_LLM_MODEL),
   UA_LLM_TIMEOUT_MS: z.coerce.number().int('UA_LLM_TIMEOUT_MS must be an integer').positive('UA_LLM_TIMEOUT_MS must be a positive integer').default(DEFAULT_LLM_TIMEOUT_MS),
+  // 文件传输：可选目录（手机 App 可浏览并下载其中文件）。未配置时 /v1/files 返回空。
+  UA_FILES_ROOT: z.string().trim().optional(),
+  UA_FILE_MAX_BYTES: z.coerce.number().int('UA_FILE_MAX_BYTES must be an integer').positive('UA_FILE_MAX_BYTES must be a positive integer').default(DEFAULT_FILE_MAX_BYTES),
 })
 
 /**
@@ -159,5 +163,7 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     llmBaseUrl: v.UA_LLM_BASE_URL,
     llmModel: v.UA_LLM_MODEL,
     llmTimeoutMs: v.UA_LLM_TIMEOUT_MS,
+    filesRoot: v.UA_FILES_ROOT && v.UA_FILES_ROOT.length > 0 ? v.UA_FILES_ROOT : undefined,
+    fileMaxBytes: v.UA_FILE_MAX_BYTES,
   }
 }

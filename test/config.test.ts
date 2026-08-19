@@ -17,6 +17,8 @@ describe('loadConfig', () => {
       llmBaseUrl: 'https://api.deepseek.com',
       llmModel: 'deepseek-chat',
       llmTimeoutMs: 60_000,
+      filesRoot: undefined,
+      fileMaxBytes: 500 * 1024 * 1024,
     })
   })
 
@@ -40,6 +42,8 @@ describe('loadConfig', () => {
       llmBaseUrl: 'https://api.deepseek.com',
       llmModel: 'deepseek-chat',
       llmTimeoutMs: 60_000,
+      filesRoot: undefined,
+      fileMaxBytes: 500 * 1024 * 1024,
     })
   })
 

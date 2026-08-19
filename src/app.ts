@@ -22,6 +22,9 @@ export type AppConfig = {
   llmBaseUrl: string
   llmModel: string
   llmTimeoutMs: number
+  /** 文件传输目录（可选）：手机 App 可浏览并下载其中的文件。 */
+  filesRoot?: string
+  fileMaxBytes: number
 }
 
 /**
@@ -108,6 +111,8 @@ export async function buildApp(
     pathPolicy,
     manifest: () => manifestBuilder.build(),
     ask: askService,
+    filesRoot: config.filesRoot,
+    fileMaxBytes: config.fileMaxBytes,
   })
   return app
 }
