@@ -50,6 +50,38 @@ function sha256Hex(input: Buffer | string): string {
   return crypto.createHash('sha256').update(input).digest('hex')
 }
 
+/** Stable revision for a sorted manifest-entry projection. */
+function revisionForEntries(entries: readonly ManifestEntry[]): string {
+  const stableJson = JSON.stringify(
+    entries.map((e) => ({
+      id: e.id,
+      relativePath: e.relativePath,
+      kind: e.kind,
+      mime: e.mime,
+      size: e.size,
+      mtime: e.mtime,
+      sha256: e.sha256,
+      title: e.title,
+    })),
+  )
+  return sha256Hex(stableJson)
+}
+
+/**
+ * Build a contract-valid manifest projection with its own revision. This lets
+ * the API keep old clients on their historical path scope while newer clients
+ * opt into the complete vault hierarchy without creating an upgrade deadlock.
+ */
+export function projectManifest(manifest: Manifest, keep: (entry: ManifestEntry) => boolean): Manifest {
+  const entries = manifest.entries.filter(keep)
+  return {
+    schemaVersion: MANIFEST_SCHEMA_VERSION,
+    generatedAt: manifest.generatedAt,
+    revision: revisionForEntries(entries),
+    entries,
+  }
+}
+
 /**
  * Entry id: base64url (unpadded) SHA-256 of the normalized relative path —
  * 32 bytes → exactly 43 chars. Independently reproducible by the client.
@@ -135,10 +167,11 @@ function kindFor(relativePath: string): AllowedKind | null {
 /**
  * Survey the vault and build the manifest. Every candidate path must pass the
  * path-policy allowlist/validation (`policy.resolve`) before it becomes an
- * entry, so raw/, books/, hidden segments, `_tmp*`, `.git`, `node_modules`,
- * symlinks and traversal are all excluded by construction. Entries are sorted
- * by relativePath; the revision hashes only the sorted entries (never
- * generatedAt); two builds over unchanged files yield the same revision.
+ * entry. All visible Markdown files (including root AGENTS.md and nested
+ * books/docs/tasks content) are eligible; hidden segments, `_tmp*`, `.git`,
+ * `node_modules`, symlinks and traversal remain excluded by construction.
+ * Entries are sorted by relativePath; the revision hashes only the sorted
+ * entries (never generatedAt); unchanged files yield the same revision.
  */
 export async function buildManifest(config: AppConfig): Promise<Manifest> {
   const policy = createPathPolicy({
@@ -186,24 +219,10 @@ export async function buildManifest(config: AppConfig): Promise<Manifest> {
 
   entries.sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0))
 
-  // Stable serialization: fixed key order, sorted entries, no generatedAt.
-  const stableJson = JSON.stringify(
-    entries.map((e) => ({
-      id: e.id,
-      relativePath: e.relativePath,
-      kind: e.kind,
-      mime: e.mime,
-      size: e.size,
-      mtime: e.mtime,
-      sha256: e.sha256,
-      title: e.title,
-    })),
-  )
-
   return {
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     generatedAt: new Date().toISOString(),
-    revision: sha256Hex(stableJson),
+    revision: revisionForEntries(entries),
     entries,
   }
 }

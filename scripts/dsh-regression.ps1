@@ -67,7 +67,23 @@ Test-Check -Name "public DSH gateway origin ($dshOrigin/_gateway/login)" -Body {
 # `$null.Count` is 0 in PowerShell 3+, so a missing tunnel or an empty
 # connections array fails the check (fail-closed, never a false PASS).
 Test-Check -Name 'dsh-gateway cloudflared tunnel connectors >= 1' -Body {
-    ((& 'D:\remote-gateway\bin\cloudflared.exe' tunnel list --output json 2>$null | ConvertFrom-Json | Where-Object name -eq 'dsh-gateway').connections).Count -ge 1
+    # Windows PowerShell 5.1 promotes native stderr to ErrorRecord objects when
+    # ErrorActionPreference is Stop. cloudflared writes its harmless upgrade
+    # notice to stderr, so capture its JSON with Continue and verify the native
+    # exit code explicitly before restoring the fail-closed global preference.
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $tunnelJson = & 'D:\remote-gateway\bin\cloudflared.exe' tunnel list --output json 2>$null
+        $cloudflaredExitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+
+    if ($cloudflaredExitCode -ne 0) { return $false }
+    $tunnel = $tunnelJson | ConvertFrom-Json | Where-Object { $_.name -eq 'dsh-gateway' }
+    $tunnel.connections.Count -ge 1
 }
 
 if ($script:failed) {

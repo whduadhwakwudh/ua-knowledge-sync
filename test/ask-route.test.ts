@@ -129,6 +129,54 @@ describe('POST /v1/ask', () => {
     expect(messages[1].content).toContain('wiki/index.md')
   })
 
+  it('accepts AGENTS.md instructions and places them in the provider system message', async () => {
+    let sentBody: unknown = null
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      sentBody = JSON.parse(String(init.body))
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 })
+    }) as unknown as typeof fetch
+    const { app, token } = await makeApp({ llmApiKey: 'k', fetchImpl })
+    const agents = '# AGENTS\n先阅读协议再执行。'
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/ask',
+      headers: bearer(token),
+      payload: { question: '开始', agentInstructions: agents },
+    })
+    expect(res.statusCode).toBe(200)
+    expect((sentBody as { messages: { content: string }[] }).messages[0].content).toContain(agents)
+  })
+
+  it('falls back to the vault root AGENTS.md when an older client omits instructions', async () => {
+    let sentBody: unknown = null
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      sentBody = JSON.parse(String(init.body))
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 })
+    }) as unknown as typeof fetch
+    const { app, token } = await makeApp({ llmApiKey: 'k', fetchImpl })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/ask',
+      headers: bearer(token),
+      payload: { question: '开始' },
+    })
+    expect(res.statusCode).toBe(200)
+    expect((sentBody as { messages: { content: string }[] }).messages[0].content).toContain(
+      'This root document is only visible to full-vault-capable clients.',
+    )
+  })
+
+  it('rejects oversized AGENTS.md instructions with 400', async () => {
+    const { app, token } = await makeApp({ llmApiKey: 'k' })
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/ask',
+      headers: bearer(token),
+      payload: { question: 'hi', agentInstructions: 'x'.repeat(32_001) },
+    })
+    expect(res.statusCode).toBe(400)
+  })
+
   it('interleaves conversation history between system and the current question', async () => {
     let sentBody: unknown = null
     const fetchImpl = (async (_url: string, init: RequestInit) => {

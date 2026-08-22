@@ -2,16 +2,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 /**
- * Exact allowlist of servable paths. A request path must begin with one of
- * these prefixes and its final filename must end with the given extension
- * (matched case-insensitively). The original normalized relative path is
- * preserved, including its case.
+ * Exact allowlist of servable paths. Every visible Markdown file in the vault
+ * is a read-only document so the mobile client can reproduce the knowledge
+ * base folder hierarchy, including the root AGENTS.md. APK artifacts remain
+ * restricted to outputs/. Hidden/reserved segments are rejected separately.
  */
 export const RULES = [
-  { prefix: 'wiki/', extension: '.md', kind: 'document' },
-  { prefix: 'outputs/', extension: '.md', kind: 'document' },
+  { prefix: '', extension: '.md', kind: 'document' },
   { prefix: 'outputs/', extension: '.apk', kind: 'artifact' },
-  { prefix: 'raw/', extension: '.md', kind: 'document' },
 ] as const
 
 export type AllowedKind = 'document' | 'artifact'

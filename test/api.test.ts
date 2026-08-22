@@ -104,7 +104,7 @@ describe('auth: bearer tokens', () => {
 })
 
 describe('GET /v1/manifest', () => {
-  it('returns the manifest for a valid token with sorted entries and contract shape', async () => {
+  it('defaults to the legacy wiki/outputs/raw scope so an old client can still sync and download an upgrade', async () => {
     const { app, config } = await makeApp()
     const token = await makeToken(config)
     const res = await app.inject({ method: 'GET', url: '/v1/manifest', headers: bearer(token) })
@@ -115,6 +115,9 @@ describe('GET /v1/manifest', () => {
     expect(typeof body.generatedAt).toBe('string')
     const paths = body.entries.map((e: { relativePath: string }) => e.relativePath)
     expect(paths).toEqual([...paths].sort())
+    expect(paths).not.toContain('AGENTS.md')
+    expect(paths).not.toContain('books/Guide.md')
+    expect(paths.every((p: string) => /^(wiki|outputs|raw)\//.test(p))).toBe(true)
     const doc = body.entries.find((e: { relativePath: string }) => e.relativePath === 'wiki/Allowed.md')
     expect(doc).toBeTruthy()
     expect(doc.id).toBe(DOC_ID)
@@ -122,6 +125,22 @@ describe('GET /v1/manifest', () => {
     const apk = body.entries.find((e: { relativePath: string }) => e.relativePath === 'outputs/app.apk')
     expect(apk.kind).toBe('artifact')
     expect(apk.mime).toBe('application/vnd.android.package-archive')
+  })
+
+  it('returns the complete folder hierarchy to clients that request the full-vault manifest scope', async () => {
+    const { app, config } = await makeApp()
+    const token = await makeToken(config)
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/manifest?scope=full-vault-v1',
+      headers: bearer(token),
+    })
+    expect(res.statusCode).toBe(200)
+    const paths = res.json().entries.map((e: { relativePath: string }) => e.relativePath)
+    expect(paths).toContain('AGENTS.md')
+    expect(paths).toContain('books/Guide.md')
+    expect(paths).toContain('wiki/Allowed.md')
+    expect(paths).toContain('outputs/app.apk')
   })
 
   it('rejects POST /v1/manifest', async () => {

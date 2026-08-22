@@ -207,4 +207,11 @@ describe('scripts/dsh-regression.ps1 (present, read-only, not executed)', () => 
     const forbidden = /Stop-Process|Start-Process|Restart-Service|Set-Service|Set-Content|Add-Content|Set-Item|New-Item|Remove-Item|Invoke-Expression|sc\s+config/i
     expect(ps1).not.toMatch(forbidden)
   })
+
+  it('tolerates native stderr warnings on Windows PowerShell 5.1 while checking cloudflared', async () => {
+    const ps1 = await fs.promises.readFile(DSH_REGRESSION_SCRIPT, 'utf8')
+    expect(ps1).toContain("$ErrorActionPreference = 'Continue'")
+    expect(ps1).toContain('$cloudflaredExitCode = $LASTEXITCODE')
+    expect(ps1).toContain("Where-Object { $_.name -eq 'dsh-gateway' }")
+  })
 })

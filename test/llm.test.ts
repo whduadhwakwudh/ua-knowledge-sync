@@ -51,11 +51,24 @@ describe('createAskService', () => {
     const body = captured?.body as { model: string; messages: { role: string; content: string }[] }
     expect(body.model).toBe('test-model')
     expect(body.messages[0].role).toBe('system')
-    expect(body.messages[0].content).toContain('知识片段')
+    expect(body.messages[0].content).toContain('正常通用大模型')
     const user = body.messages[1].content
     expect(user).toContain('怎么同步？')
     expect(user).toContain('wiki/同步协议.md')
     expect(user).toContain('manifest 指纹缓存 TTL 5 秒。')
+  })
+
+  it('injects the complete AGENTS.md into the system message', async () => {
+    let capturedBody: unknown = null
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      capturedBody = JSON.parse(String(init.body))
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 })
+    }) as unknown as typeof fetch
+    const agents = '# AGENTS\n完整工作区协议\n不要截断。'
+    await service({ fetchImpl }).ask('开始', [], [], agents)
+    const system = (capturedBody as { messages: { content: string }[] }).messages[0].content
+    expect(system).toContain(agents)
+    expect(system).toContain('除 AGENTS.md 外')
   })
 
   it('never includes knowledge when none is supplied', async () => {
@@ -133,13 +146,11 @@ describe('extractAnswer', () => {
 })
 
 describe('systemPrompt', () => {
-  it('requires hybrid answers that distinguish vault evidence from model knowledge', () => {
-    const prompt = systemPrompt()
-    expect(prompt).toContain('知识片段')
-    expect(prompt).toContain('来源')
-    expect(prompt).toContain('主动结合')
-    expect(prompt).toContain('模型通用知识')
-    expect(prompt).toContain('未联网核验')
-    expect(prompt).toContain('中文')
+  it('keeps normal model capabilities and uses AGENTS.md as the workspace rules', () => {
+    const prompt = systemPrompt('# protocol')
+    expect(prompt).toContain('正常通用大模型')
+    expect(prompt).toContain('AGENTS.md')
+    expect(prompt).toContain('# protocol')
+    expect(prompt).toContain('除 AGENTS.md 外')
   })
 })

@@ -19,7 +19,9 @@ async function makeVault(): Promise<string> {
   await fs.promises.mkdir(path.join(root, 'wiki', 'sub'), { recursive: true })
   await fs.promises.mkdir(path.join(root, 'outputs'), { recursive: true })
   await fs.promises.mkdir(path.join(root, 'raw'), { recursive: true })
+  await fs.promises.mkdir(path.join(root, 'books', 'guide'), { recursive: true })
   await fs.promises.mkdir(path.join(root, 'wiki', '.git'), { recursive: true })
+  await fs.promises.writeFile(path.join(root, 'AGENTS.md'), '# Workspace rules\n')
   // Frontmatter title wins over H1.
   await fs.promises.writeFile(path.join(root, 'wiki', 'frontmatter.md'), '---\ntitle: Frontmatter Title\n---\n# H1 Fallback\n\nbody\n')
   // Empty frontmatter title falls through to the H1.
@@ -31,6 +33,7 @@ async function makeVault(): Promise<string> {
   await fs.promises.writeFile(path.join(root, 'outputs', 'app.apk'), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x01, 0x02]))
   // Files that must never be manifest entries:
   await fs.promises.writeFile(path.join(root, 'raw', 'note.md'), '# Raw note\n')
+  await fs.promises.writeFile(path.join(root, 'books', 'guide', 'chapter.md'), '# Book chapter\n')
   await fs.promises.writeFile(path.join(root, 'wiki', '.hidden.md'), '# hidden\n')
   await fs.promises.writeFile(path.join(root, 'wiki', '_tmp_scratch.md'), '# tmp\n')
   await fs.promises.writeFile(path.join(root, 'wiki', '.git', 'config.md'), '# git config\n')
@@ -53,6 +56,8 @@ function configFor(vaultRoot: string): AppConfig {
 }
 
 const EXPECTED_PATHS = [
+  'AGENTS.md',
+  'books/guide/chapter.md',
   'outputs/app.apk',
   'outputs/report.md',
   'raw/note.md',
@@ -80,14 +85,18 @@ describe('buildManifest: allowlist coverage', () => {
     expect(paths).toEqual([...EXPECTED_PATHS])
     // raw/ 已加入允许列表：raw 的 Markdown 作为 document 同步。
     expect(paths.some((p) => p.startsWith('raw/'))).toBe(true)
+    expect(paths).toContain('AGENTS.md')
+    expect(paths).toContain('books/guide/chapter.md')
     expect(paths.some((p) => p.includes('.hidden'))).toBe(false)
     expect(paths.some((p) => p.includes('_tmp'))).toBe(false)
     expect(paths.some((p) => p.includes('.git'))).toBe(false)
   })
 
-  it('runs against the shared fixture vault and yields exactly its four allowlisted files', async () => {
+  it('runs against the shared fixture vault and yields all six allowlisted files', async () => {
     const manifest = await buildManifest(configFor(SHARED_VAULT))
     expect(manifest.entries.map((e) => e.relativePath).sort()).toEqual([
+      'AGENTS.md',
+      'books/Guide.md',
       'outputs/app.apk',
       'outputs/report.md',
       'raw/note.md',

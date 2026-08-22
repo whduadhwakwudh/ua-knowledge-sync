@@ -7,7 +7,7 @@ import rateLimit from '@fastify/rate-limit'
 import { PathPolicyError } from './path-policy.js'
 import type { OpenedFile, PathPolicy } from './path-policy.js'
 import type { TokenStore } from './token-store.js'
-import type { Manifest } from './manifest.js'
+import { projectManifest, type Manifest } from './manifest.js'
 import { createArtifactIndex } from './artifact-index.js'
 import { bearerAuthPlugin } from './auth.js'
 import { createIpLimiter } from './ip-limiter.js'
@@ -16,6 +16,7 @@ import {
   MAX_CHUNK_EXCERPT_CHARS,
   MAX_CHUNK_PATH_CHARS,
   MAX_CHUNK_TITLE_CHARS,
+  MAX_AGENT_INSTRUCTIONS_CHARS,
   MAX_HISTORY_ITEM_CHARS,
   MAX_HISTORY_ITEMS,
   MAX_KNOWLEDGE_CHUNKS,
@@ -272,11 +273,19 @@ function entryMatchesOpened(
 export { entryMatchesOpened }
 
 function manifestHandler(deps: RouteDeps) {
-  return async (_request: FastifyRequest, reply: FastifyReply) => {
+  return async (request: FastifyRequest, reply: FastifyReply) => {
     // Correctness first: rebuild fresh on every request (fingerprint cache
     // inside the manifest builder). Never cache the manifest client-side.
     const manifest = await deps.manifest()
-    return reply.header('cache-control', 'no-store').send(manifest)
+    const query = request.query as { scope?: unknown }
+    // Compatibility bridge: 2.3.x only accepts wiki/outputs/raw paths. It must
+    // receive that legacy projection so it can sync and download the upgrade
+    // APK. New clients explicitly opt into the complete vault hierarchy.
+    const selected =
+      query.scope === 'full-vault-v1'
+        ? manifest
+        : projectManifest(manifest, (entry) => /^(wiki|outputs|raw)\//.test(entry.relativePath))
+    return reply.header('cache-control', 'no-store').send(selected)
   }
 }
 
@@ -376,11 +385,11 @@ function artifactHandler(deps: RouteDeps) {
  * an error message string. Content limits mirror src/llm.ts; oversized
  * payloads fail closed with 400 before any upstream call.
  */
-function parseAskBody(body: unknown): { question: string; knowledge: KnowledgeChunk[]; history: ChatHistoryItem[] } | { error: string } {
+function parseAskBody(body: unknown): { question: string; knowledge: KnowledgeChunk[]; history: ChatHistoryItem[]; agentInstructions: string } | { error: string } {
   if (body === null || typeof body !== 'object') {
     return { error: 'body must be a JSON object' }
   }
-  const b = body as { question?: unknown; knowledge?: unknown; history?: unknown }
+  const b = body as { question?: unknown; knowledge?: unknown; history?: unknown; agentInstructions?: unknown }
   if (typeof b.question !== 'string') {
     return { error: 'question must be a string' }
   }
@@ -390,6 +399,13 @@ function parseAskBody(body: unknown): { question: string; knowledge: KnowledgeCh
   }
   if (question.length > MAX_QUESTION_CHARS) {
     return { error: `question must not exceed ${MAX_QUESTION_CHARS} characters` }
+  }
+  const agentInstructions = b.agentInstructions === undefined ? '' : b.agentInstructions
+  if (typeof agentInstructions !== 'string') {
+    return { error: 'agentInstructions must be a string' }
+  }
+  if (agentInstructions.length > MAX_AGENT_INSTRUCTIONS_CHARS) {
+    return { error: `agentInstructions must not exceed ${MAX_AGENT_INSTRUCTIONS_CHARS} characters` }
   }
   const knowledge: KnowledgeChunk[] = []
   if (b.knowledge !== undefined) {
@@ -449,7 +465,31 @@ function parseAskBody(body: unknown): { question: string; knowledge: KnowledgeCh
       history.push({ role: item.role, content: item.content })
     }
   }
-  return { question, knowledge, history }
+  return { question, knowledge, history, agentInstructions }
+}
+
+/**
+ * New clients send the synced root AGENTS.md with every assistant request.
+ * Legacy clients cannot see root-level files in their compatibility manifest,
+ * so read the same file from the configured vault as a backwards-compatible
+ * fallback. A client-supplied non-empty value always wins.
+ */
+async function resolveAgentInstructions(deps: RouteDeps, supplied: string): Promise<string> {
+  if (supplied.trim().length > 0) return supplied
+
+  let opened: OpenedFile | undefined
+  try {
+    opened = await deps.pathPolicy.open('AGENTS.md', 'document')
+    if (opened.size > MAX_AGENT_INSTRUCTIONS_CHARS) return ''
+    const handle = opened.handle as unknown as import('node:fs/promises').FileHandle
+    return await handle.readFile({ encoding: 'utf8' })
+  } catch {
+    // A missing/unreadable root protocol must not make the assistant endpoint
+    // unavailable; llm.systemPrompt already has a safe generic fallback.
+    return ''
+  } finally {
+    await opened?.handle.close().catch(() => {})
+  }
 }
 
 function askHandler(deps: RouteDeps) {
@@ -460,7 +500,8 @@ function askHandler(deps: RouteDeps) {
     }
     // 问题/知识/历史均属用户内容，绝不写入日志；只记录调用结果状态。
     try {
-      const { answer } = await deps.ask.ask(parsed.question, parsed.knowledge, parsed.history)
+      const agentInstructions = await resolveAgentInstructions(deps, parsed.agentInstructions)
+      const { answer } = await deps.ask.ask(parsed.question, parsed.knowledge, parsed.history, agentInstructions)
       return reply.code(200).send({ answer })
     } catch (err) {
       if (err instanceof AskError) {

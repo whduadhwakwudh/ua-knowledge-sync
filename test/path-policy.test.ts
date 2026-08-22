@@ -55,10 +55,8 @@ function expectNoPathLeak(err: PathPolicyError) {
 describe('RULES allowlist', () => {
   it('is the exact required allowlist', () => {
     expect(RULES).toEqual([
-      { prefix: 'wiki/', extension: '.md', kind: 'document' },
-      { prefix: 'outputs/', extension: '.md', kind: 'document' },
+      { prefix: '', extension: '.md', kind: 'document' },
       { prefix: 'outputs/', extension: '.apk', kind: 'artifact' },
-      { prefix: 'raw/', extension: '.md', kind: 'document' },
     ])
   })
 })
@@ -92,6 +90,17 @@ describe('resolve: allowed paths', () => {
     const r = await makePolicy().resolve('raw/note.md', 'document')
     expect(r.relativePath).toBe('raw/note.md')
     expect(r.kind).toBe('document')
+  })
+
+  it('resolves root AGENTS.md and Markdown in any visible vault folder', async () => {
+    const root = await makeRoot()
+    await fs.promises.mkdir(path.join(root, 'books', 'guide'), { recursive: true })
+    await fs.promises.writeFile(path.join(root, 'AGENTS.md'), '# workspace rules\n')
+    await fs.promises.writeFile(path.join(root, 'books', 'guide', 'chapter.md'), '# chapter\n')
+    const policy = makePolicy({ vaultRoot: root })
+
+    expect((await policy.resolve('AGENTS.md', 'document')).relativePath).toBe('AGENTS.md')
+    expect((await policy.resolve('books/guide/chapter.md', 'document')).relativePath).toBe('books/guide/chapter.md')
   })
 
   it('normalizes backslashes to forward slashes and keeps the original name', async () => {
@@ -144,11 +153,9 @@ describe('resolve: traversal and absolute input rejection', () => {
 
 describe('resolve: outside the exact allowlist', () => {
   const cases: Array<[string, string, string]> = [
-    ['books root', 'books/x.md', 'not_allowed'],
-    ['docs root', 'docs/x.md', 'not_allowed'],
-    ['no root prefix', 'Allowed.md', 'not_allowed'],
     ['unknown extension', 'wiki/Allowed.txt', 'not_allowed'],
     ['no extension', 'wiki/Allowed', 'not_allowed'],
+    ['apk outside outputs', 'books/app.apk', 'not_allowed'],
   ]
   for (const [label, input, code] of cases) {
     it(`rejects ${label}`, async () => {
